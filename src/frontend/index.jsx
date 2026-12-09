@@ -13,17 +13,30 @@
  * there is no supported bridge call to open Rovo Chat from a panel, so
  * no button pretends to do that.
  *
+ * The default import MUST be named `React`: the Forge bundler compiles
+ * JSX with the pragma `React.createElement`, and @forge/ui's default
+ * export is `{ createElement }`. Naming it anything else (e.g. ForgeUI)
+ * leaves `React` undefined and the panel never renders.
+ *
+ * There is NO `Section` component in @forge/ui 1.11.4 (only
+ * `SectionMessage`, which is a styled message, not a container). Do NOT
+ * re-add a `Section` import: it resolves to `undefined`, so every
+ * `<Section>` becomes an element with `type: undefined` and the
+ * reconciler throws "Unexpected child type: object" the first time the
+ * panel renders triage content. Grouping uses `Fragment` instead.
+ * (The newer UI Kit, @forge/react, does have a `Section` component —
+ * that is a migration, not a one-line import fix.)
+ *
  * Phase 1: the live Jira read is not wired yet, so the panel first
  * reports that and offers a clearly labelled sample preview. The sample
  * data is fictional and is never presented as real Jira data.
  * TODO(PHASE 2): remove the sample preview once the live read works.
  */
 
-import ForgeUI, {
+import React, {
   render,
   Fragment,
   Text,
-  Section,
   Button,
   Heading,
   Table,
@@ -33,7 +46,6 @@ import ForgeUI, {
   useEffect,
   useProductContext,
 } from '@forge/ui';
-import { invoke } from '@forge/bridge';
 import sampleIssue from '../sample-issue';
 
 const { SAMPLE_ISSUE } = sampleIssue;
@@ -67,6 +79,15 @@ const App = () => {
   const load = async (payload, sample) => {
     setLoading(true);
     try {
+      // @forge/bridge is imported lazily on purpose: its invoke module
+      // calls getCallBridge() at import time and throws
+      // ("Unable to establish a connection with the Custom UI bridge")
+      // if the bridge has not been injected yet. A top-level static
+      // import therefore kills the whole panel before it can render
+      // (Jira shows only skeleton bars and the resolver is never called).
+      // Importing it here, after the worker is running, defers that
+      // check to call time.
+      const { invoke } = await import('@forge/bridge');
       const response = await invoke('getTriageContext', payload);
       setResult(response);
       setIsSample(Boolean(sample));
@@ -83,7 +104,17 @@ const App = () => {
 
   useEffect(() => {
     if (issueId) {
-      load({ issueId }, false);
+      // Return load()'s promise on purpose: the UI Kit runtime awaits
+      // the effect callback (see @forge/ui backend-runtime, changeEffect
+      // case), which keeps the side-effects queue enabled for the whole
+      // async load. Without the return, load() runs fire-and-forget:
+      // the synchronous setLoading(true) at its start enqueues an
+      // action effect whose resolution DISABLES the queue, and the later
+      // async setResult()/setLoading(false) then throw
+      // "dispatch must be called inside of an event handler...".
+      // (The Button onClick below already returns load()'s promise for
+      // the same reason.)
+      return load({ issueId }, false);
     } else {
       setLoading(false);
       setResult({
@@ -106,11 +137,11 @@ const App = () => {
 
       {!loading && result && !result.ok && (
         <Fragment>
-          <Section>
+          <Fragment>
             <Text>{result.message}</Text>
-          </Section>
+          </Fragment>
           {result.error === 'LIVE_JIRA_READ_NOT_WIRED' && (
-            <Section>
+            <Fragment>
               <Text>
                 Live data is not connected yet. You can preview the panel
                 with sample data in the meantime.
@@ -119,7 +150,7 @@ const App = () => {
                 text="Preview with sample issue"
                 onClick={async () => load({ issue: SAMPLE_ISSUE }, true)}
               />
-            </Section>
+            </Fragment>
           )}
         </Fragment>
       )}
@@ -127,15 +158,15 @@ const App = () => {
       {!loading && triage && (
         <Fragment>
           {isSample && (
-            <Section>
+            <Fragment>
               <Text>
                 Sample data — this is not real Jira data. The live Jira
                 read is not connected yet.
               </Text>
-            </Section>
+            </Fragment>
           )}
 
-          <Section>
+          <Fragment>
             <Heading size="small">Recommendation</Heading>
             <Text>
               Recommended priority: {triage.recommendedPriority}
@@ -163,9 +194,9 @@ const App = () => {
                 {index + 1}. {step.text} ({step.reason})
               </Text>
             ))}
-          </Section>
+          </Fragment>
 
-          <Section>
+          <Fragment>
             <Heading size="small">Risk signals</Heading>
             {triage.signals.length === 0 ? (
               <Text>No risk signals found for this issue.</Text>
@@ -191,9 +222,9 @@ const App = () => {
                 ))}
               </Table>
             )}
-          </Section>
+          </Fragment>
 
-          <Section>
+          <Fragment>
             <Heading size="small">Linked goals</Heading>
             {triageContext && triageContext.goals.length === 0 ? (
               <Text>No goals linked to this issue.</Text>
@@ -203,9 +234,9 @@ const App = () => {
                 <Text key={`goal-${index}`}>• {goal.id}</Text>
               ))
             )}
-          </Section>
+          </Fragment>
 
-          <Section>
+          <Fragment>
             <Heading size="small">Recent decisions</Heading>
             {triageContext && triageContext.comments.length === 0 ? (
               <Text>No recent comments found for this issue.</Text>
@@ -215,14 +246,14 @@ const App = () => {
                 <Text key={`comment-${index}`}>• {comment.id}</Text>
               ))
             )}
-          </Section>
+          </Fragment>
 
-          <Section>
+          <Fragment>
             <Text>
               Ask the Triage Context Agent in Rovo Chat for a
               conversational triage of this issue.
             </Text>
-          </Section>
+          </Fragment>
         </Fragment>
       )}
     </Fragment>
