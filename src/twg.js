@@ -347,6 +347,15 @@ function mapWorkItem(node) {
   };
 }
 
+// "Active" means open: a Done/Closed/Resolved item is not load, and an item
+// with no status at all is not counted as open either (same rule as the
+// field-tested reference implementation).
+function openWorkItems(items) {
+  return (items || []).filter(
+    (item) => item.statusName && !/^(done|closed|resolved)$/i.test(item.statusName)
+  );
+}
+
 // Reserved for the get-goal-progress / user goals-projects wiring
 // (follow-up after phase 2 step 2); kept here so the mapping is
 // written once.
@@ -359,9 +368,8 @@ function mapGoalOrProject(node) {
   };
 }
 
-// Reserved for the get-goal-progress action (follow-up after phase 2
-// step 2).
-// eslint-disable-next-line no-unused-vars
+// mapGoalUpdate shapes goal updates for fetchGoalUpdates, used by the
+// getGoalProgress action in src/index.js.
 function mapGoalUpdate(node) {
   return {
     id: (node && node.id) || null,
@@ -448,6 +456,50 @@ function emptyContext(live, note, sources) {
     note,
     sources,
   };
+}
+
+// Fetch a user's assigned work items from Teamwork Graph and return their
+// real active (open) work items. Never throws and never invents a count:
+// on failure it returns ok: false with activeCount null and items [].
+async function fetchAssigneeWorkload(apiClient, userAri) {
+  if (!apiClient || !userAri) {
+    return { ok: false, activeCount: null, items: [], error: 'MISSING_USER_ARI' };
+  }
+  const res = await runTwgQuery(apiClient, buildUserAssignedWorkItemsQuery(userAri));
+  if (!res.ok) {
+    return { ok: false, activeCount: null, items: [], error: res.error };
+  }
+  const items = nodesFrom(res.data, 'atlassianUserAssignedJiraWorkItems', mapWorkItem);
+  const openItems = openWorkItems(items);
+  return { ok: true, activeCount: openItems.length, items: openItems, error: null };
+}
+
+// Fetch the updates for a goal from Teamwork Graph. Never throws and never
+// invents updates: on failure it returns ok: false with updates [] and latest null.
+async function fetchGoalUpdates(apiClient, goalAri) {
+  if (!apiClient || !goalAri) {
+    return { ok: false, updates: [], latest: null, error: 'MISSING_GOAL_ARI' };
+  }
+  const res = await runTwgQuery(apiClient, buildGoalUpdatesQuery(goalAri));
+  if (!res.ok) {
+    return { ok: false, updates: [], latest: null, error: res.error };
+  }
+  const updates = nodesFrom(res.data, 'atlassianGoalUpdates', mapGoalUpdate);
+  return { ok: true, updates, latest: latestGoalUpdate(updates), error: null };
+}
+
+// Pick the most recent goal update by createdAt; fall back to the first
+// update when none has a date, and to null for an empty list.
+function latestGoalUpdate(updates) {
+  if (!updates || updates.length === 0) return null;
+  let latest = null;
+  for (const update of updates) {
+    if (!latest) { latest = update; continue; }
+    if (update.createdAt && (!latest.createdAt || update.createdAt > latest.createdAt)) {
+      latest = update;
+    }
+  }
+  return latest;
 }
 
 /**
@@ -568,20 +620,13 @@ async function fetchTriageContext(apiClient, issue, cloudId) {
   let assigneeWorkload = null;
   let teamWorkloads = [];
   if (assigneeAri) {
-    const assignedRes = await runTwgQuery(apiClient, buildUserAssignedWorkItemsQuery(assigneeAri));
-    if (assignedRes.ok) {
+    const workloadRes = await fetchAssigneeWorkload(apiClient, assigneeAri);
+    if (workloadRes.ok) {
       sources.workload = 'ok';
-      const items = nodesFrom(assignedRes.data, 'atlassianUserAssignedJiraWorkItems', mapWorkItem);
-      // "Active" means open: a Done/Closed/Resolved item is not load.
-      // An item with no status at all is not counted as open either
-      // (same rule as the field-tested reference implementation).
-      const openItems = items.filter(
-        (item) => item.statusName && !/^(done|closed|resolved)$/i.test(item.statusName)
-      );
-      assigneeWorkload = { activeCount: openItems.length };
+      assigneeWorkload = { activeCount: workloadRes.activeCount };
     } else {
       sources.workload = 'error';
-      console.error(`[triage-context] Teamwork Graph assigned-work query failed: ${assignedRes.error}`);
+      console.error(`[triage-context] Teamwork Graph assigned-work query failed: ${workloadRes.error}`);
       failedNames.push('workload');
     }
 
@@ -606,16 +651,9 @@ async function fetchTriageContext(apiClient, issue, cloudId) {
             .filter((member) => member.accountId)
             .slice(0, 12)
             .map(async (member) => {
-              const workRes = await runTwgQuery(
-                apiClient,
-                buildUserAssignedWorkItemsQuery(userAriFromAccountId(member.accountId))
-              );
-              if (!workRes.ok) return { accountId: member.accountId, displayName: member.displayName, activeCount: null };
-              const memberItems = nodesFrom(workRes.data, 'atlassianUserAssignedJiraWorkItems', mapWorkItem);
-              const openCount = memberItems.filter(
-                (item) => item.statusName && !/^(done|closed|resolved)$/i.test(item.statusName)
-              ).length;
-              return { accountId: member.accountId, displayName: member.displayName, activeCount: openCount };
+          const workloadRes = await fetchAssigneeWorkload(apiClient, userAriFromAccountId(member.accountId));
+          if (!workloadRes.ok) return { accountId: member.accountId, displayName: member.displayName, activeCount: null };
+          return { accountId: member.accountId, displayName: member.displayName, activeCount: workloadRes.activeCount };
             })
         );
         teamWorkloads = memberWorkloads;
@@ -660,4 +698,7 @@ module.exports = {
   buildTeamMembersQuery,
   userAriFromAccountId,
   fetchTriageContext,
+  fetchAssigneeWorkload,
+  fetchGoalUpdates,
+  latestGoalUpdate,
 };

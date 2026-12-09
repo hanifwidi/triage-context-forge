@@ -496,6 +496,97 @@ test('stale check ignores comment dates when the comments read failed', () => {
   assert.ok(stale.signals.some((signal) => signal.id === 'stale'));
 });
 
+// 13. The wired get-assignee-workload helper returns OPEN items only:
+//     To Do and In Progress count; Done, Closed, Resolved and no-status do not.
+asyncTest('twg assignee workload returns open items only', async () => {
+  const seen = [];
+  const client = fakeTwgClient((op) => {
+    seen.push(op);
+    if (op === 'triage_assignedWork') {
+      return {
+        data: {
+          atlassianUserAssignedJiraWorkItems: connection([
+            { id: 'w1', key: 'KAN-1', status: { name: 'To Do' } },
+            { id: 'w2', key: 'KAN-2', status: { name: 'In Progress' } },
+            { id: 'w3', key: 'KAN-3', status: { name: 'Done' } },
+            { id: 'w4', key: 'KAN-4', status: { name: 'Closed' } },
+            { id: 'w5', key: 'KAN-5', status: { name: 'Resolved' } },
+            { id: 'w6', key: 'KAN-6' },
+          ]),
+        },
+      };
+    }
+    return { data: {} };
+  });
+  const result = await twg.fetchAssigneeWorkload(client, 'ari:cloud:identity::user/u1');
+  assert.ok(seen.includes('triage_assignedWork'));
+  assert.strictEqual(result.ok, true);
+  assert.strictEqual(result.activeCount, 2);
+  assert.deepStrictEqual(result.items.map((item) => item.key), ['KAN-1', 'KAN-2']);
+});
+
+// 14. A failed workload read invents no count: activeCount stays null.
+asyncTest('twg assignee workload failure returns no invented count', async () => {
+  const client = fakeTwgClient(() => ({
+    errors: [{ message: 'Field atlassianUserAssignedJiraWorkItems failed: scope not granted' }],
+  }));
+  const result = await twg.fetchAssigneeWorkload(client, 'ari:cloud:identity::user/u1');
+  assert.strictEqual(result.ok, false);
+  assert.strictEqual(result.activeCount, null);
+  assert.deepStrictEqual(result.items, []);
+});
+
+// 15. The wired get-goal-progress helper returns mapped updates, latest by date.
+asyncTest('twg goal updates return mapped updates and the latest', async () => {
+  const seen = [];
+  const client = fakeTwgClient((op) => {
+    seen.push(op);
+    if (op === 'triage_goalUpdates') {
+      return {
+        data: {
+          atlassianGoalUpdates: connection([
+            { id: 'u1', summary: 'On track', createdAt: '2026-12-01T09:00:00.000Z', newState: 'ON_TRACK', newScore: 0.8 },
+            { id: 'u2', summary: 'At risk', createdAt: '2026-12-05T09:00:00.000Z', newState: 'AT_RISK', newScore: 0.4 },
+          ]),
+        },
+      };
+    }
+    return { data: {} };
+  });
+  const result = await twg.fetchGoalUpdates(client, 'ari:cloud:platform:goal/g1');
+  assert.ok(seen.includes('triage_goalUpdates'));
+  assert.strictEqual(result.ok, true);
+  assert.strictEqual(result.updates.length, 2);
+  assert.strictEqual(result.updates[0].id, 'u1');
+  assert.strictEqual(result.updates[0].newScore, 0.8);
+  assert.strictEqual(result.updates[1].newState, 'AT_RISK');
+  assert.strictEqual(result.latest.id, 'u2');
+  assert.strictEqual(result.latest.newScore, 0.4);
+});
+
+// 16. A failed goal-updates read invents no updates.
+asyncTest('twg goal updates failure returns empty updates', async () => {
+  const client = fakeTwgClient(() => ({
+    errors: [{ message: 'Field atlassianGoalUpdates failed: scope not granted' }],
+  }));
+  const result = await twg.fetchGoalUpdates(client, 'ari:cloud:platform:goal/g1');
+  assert.strictEqual(result.ok, false);
+  assert.deepStrictEqual(result.updates, []);
+  assert.strictEqual(result.latest, null);
+});
+
+// 17. latestGoalUpdate picks the most recent dated update, else the first.
+test('twg latestGoalUpdate picks the most recent dated update', () => {
+  const a = { id: 'a', createdAt: '2026-12-05T09:00:00.000Z' };
+  const b = { id: 'b', createdAt: '2026-12-01T09:00:00.000Z' };
+  const c = { id: 'c', createdAt: null };
+  assert.strictEqual(twg.latestGoalUpdate([b, a, c]).id, 'a');
+  assert.strictEqual(twg.latestGoalUpdate([b, c]).id, 'b');
+  assert.strictEqual(twg.latestGoalUpdate([c, b]).id, 'b');
+  assert.strictEqual(twg.latestGoalUpdate([{ id: 'x' }, { id: 'y' }]).id, 'x');
+  assert.strictEqual(twg.latestGoalUpdate([]), null);
+});
+
 (async () => {
   // asyncTest calls above already ran; give them a tick to finish.
   await new Promise((resolve) => setTimeout(resolve, 0));

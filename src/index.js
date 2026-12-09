@@ -24,12 +24,15 @@
  * payload.context.cloudId for Rovo/MCP actions) plus the numeric
  * issue id from the Jira read — never hardcoded, so the app works on
  * any site it is installed on.
+ * Phase 2, step 3 (9 Dec 2026): the Rovo/MCP actions getAssigneeWorkload
+ * and getGoalProgress are wired to the same Teamwork Graph queries, so the
+ * agent reports real workloads and goal updates instead of a stub error.
  */
 
 import api, { route } from '@forge/api';
 import Resolver from '@forge/resolver';
 import { triageIssue } from './triage';
-import { fetchTriageContext } from './twg';
+import { fetchTriageContext, fetchAssigneeWorkload, fetchGoalUpdates, userAriFromAccountId } from './twg';
 import { SAMPLE_ISSUE, SAMPLE_CONTEXT } from './sample-issue';
 
 // Live Jira read is ON (phase 2, step 1, 9 Dec 2026). Verified live on
@@ -178,38 +181,85 @@ export async function getTriageContext(payload) {
 
 /**
  * Action: get-assignee-workload.
- * Phase 1 stub: the live workload read from Teamwork Graph is not wired
- * yet, so this returns a clear not-wired error instead of invented
- * numbers. Phase 2 returns the real active work-item count.
+ * Returns the user's real active (open) assigned work items from Teamwork
+ * Graph. The input userId is the full user ARI (as the manifest declares);
+ * a bare account id is converted to an ARI. Never invents a count: on
+ * failure it returns activeCount null and items [].
  */
 export async function getAssigneeWorkload(payload) {
   const input = (payload && payload.payload) || payload || {};
+  const userId = input.userId || null;
+  if (!userId) {
+    return {
+      ok: false,
+      live: false,
+      error: 'MISSING_USER_ID',
+      userId: null,
+      activeCount: null,
+      items: [],
+      message: 'No userId was supplied, so no workload could be read.',
+    };
+  }
+  const userAri = userId.startsWith('ari:') ? userId : userAriFromAccountId(userId);
+  const result = await fetchAssigneeWorkload(api.asUser(), userAri);
+  if (!result.ok) {
+    return {
+      ok: false,
+      live: false,
+      error: 'TWG_READ_FAILED',
+      userId,
+      activeCount: null,
+      items: [],
+      message: `The Teamwork Graph workload read failed (${result.error}). No workload data is available; do not guess a workload.`,
+    };
+  }
   return {
-    ok: false,
-    live: false,
-    error: 'LIVE_READ_NOT_WIRED',
-    userId: input.userId || null,
-    activeCount: null,
-    message:
-      'Live workload read from Teamwork Graph is not wired yet (phase 2). Do not guess a workload.',
+    ok: true,
+    live: true,
+    userId,
+    activeCount: result.activeCount,
+    items: result.items,
   };
 }
 
 /**
  * Action: get-goal-progress.
- * Phase 1 stub: same status as getAssigneeWorkload. Phase 2 returns the
- * latest updates for the goal from the atlassianGoalUpdates query.
+ * Returns the real goal updates from Teamwork Graph, with the latest
+ * update picked by createdAt. Never invents updates: on failure it
+ * returns updates [] and latest null.
  */
 export async function getGoalProgress(payload) {
   const input = (payload && payload.payload) || payload || {};
+  const goalId = input.goalId || null;
+  if (!goalId) {
+    return {
+      ok: false,
+      live: false,
+      error: 'MISSING_GOAL_ID',
+      goalId: null,
+      updates: [],
+      latest: null,
+      message: 'No goalId was supplied, so no goal updates could be read.',
+    };
+  }
+  const result = await fetchGoalUpdates(api.asUser(), goalId);
+  if (!result.ok) {
+    return {
+      ok: false,
+      live: false,
+      error: 'TWG_READ_FAILED',
+      goalId,
+      updates: [],
+      latest: null,
+      message: `The Teamwork Graph goal-updates read failed (${result.error}). No goal updates are available; do not invent goal updates.`,
+    };
+  }
   return {
-    ok: false,
-    live: false,
-    error: 'LIVE_READ_NOT_WIRED',
-    goalId: input.goalId || null,
-    updates: [],
-    message:
-      'Live goal updates from Teamwork Graph are not wired yet (phase 2). Do not invent goal updates.',
+    ok: true,
+    live: true,
+    goalId,
+    updates: result.updates,
+    latest: result.latest,
   };
 }
 

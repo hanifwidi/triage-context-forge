@@ -38,6 +38,7 @@ modules:
         - get-goal-progress
   action:
     - key: get-triage-context
+      name: Get triage context
       function: getTriageContext
       actionVerb: GET
       description: >
@@ -50,6 +51,7 @@ modules:
           required: true
           description: The ID of the Jira issue to triage
     - key: get-assignee-workload
+      name: Get assignee workload
       function: getAssigneeWorkload
       actionVerb: GET
       description: >
@@ -61,6 +63,7 @@ modules:
           required: true
           description: The ARI of the Atlassian user, e.g. ari:cloud:identity::user/...
     - key: get-goal-progress
+      name: Get goal progress
       function: getGoalProgress
       actionVerb: GET
       description: >
