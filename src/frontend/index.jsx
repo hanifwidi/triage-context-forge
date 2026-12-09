@@ -53,23 +53,24 @@
  * signals are rendered as a list of Text lines instead of a table;
  * the content (label + detail) is unchanged.
  *
- * Phase 1: the live Jira read is not wired yet, so the panel first
- * reports that and offers a clearly labelled sample preview. The sample
- * data is fictional and is never presented as real Jira data.
- * TODO(PHASE 2): remove the sample preview once the live read works.
+ * The live Jira read is wired (phase 2, step 1, 9 Dec 2026): the panel
+ * loads the real issue through the resolver and shows the triage for
+ * it. The sample preview is gone — the panel no longer offers
+ * "Preview with sample issue" and no longer labels anything "Sample
+ * data". The Teamwork Graph context is still stubbed (empty) until
+ * its live read is wired in a later step.
+ * TODO(PHASE 2): the sample issue file (src/sample-issue.js) is kept
+ * only for the local tests, the iframe test harness, and the
+ * Rovo/MCP inline-issue path. Delete it if nothing uses it anymore.
  */
 
 import React, { useCallback, useEffect, useState, Fragment } from 'react';
 import ForgeReconciler, {
-  Button,
   Heading,
   Text,
   useProductContext,
 } from '@forge/react';
 import { invoke } from '@forge/bridge';
-import sampleIssue from '../sample-issue';
-
-const { SAMPLE_ISSUE } = sampleIssue;
 
 /**
  * Read the open issue id from the panel context. Primary path is the
@@ -102,21 +103,18 @@ const App = () => {
   const issueId = issueIdFromContext(context);
   const [loading, setLoading] = useState(true);
   const [result, setResult] = useState(null);
-  const [isSample, setIsSample] = useState(false);
 
-  const load = useCallback(async (payload, sample) => {
+  const load = useCallback(async (payload) => {
     setLoading(true);
     try {
       const response = await invoke('getTriageContext', payload);
       setResult(response);
-      setIsSample(Boolean(sample));
     } catch (error) {
       setResult({
         ok: false,
         error: 'INVOKE_FAILED',
         message: 'Could not load the triage context. Please try again.',
       });
-      setIsSample(false);
     } finally {
       setLoading(false);
     }
@@ -132,7 +130,7 @@ const App = () => {
       return;
     }
     if (issueId) {
-      load({ issueId }, false);
+      load({ issueId });
     } else {
       setLoading(false);
       setResult({
@@ -155,36 +153,12 @@ const App = () => {
 
       {!loading && result && !result.ok && (
         <Fragment>
-          <Fragment>
-            <Text>{result.message}</Text>
-          </Fragment>
-          {result.error === 'LIVE_JIRA_READ_NOT_WIRED' && (
-            <Fragment>
-              <Text>
-                Live data is not connected yet. You can preview the panel
-                with sample data in the meantime.
-              </Text>
-              <Button
-                onClick={async () => load({ issue: SAMPLE_ISSUE }, true)}
-              >
-                Preview with sample issue
-              </Button>
-            </Fragment>
-          )}
+          <Text>{result.message}</Text>
         </Fragment>
       )}
 
       {!loading && triage && (
         <Fragment>
-          {isSample && (
-            <Fragment>
-              <Text>
-                Sample data — this is not real Jira data. The live Jira
-                read is not connected yet.
-              </Text>
-            </Fragment>
-          )}
-
           <Fragment>
             <Heading size="small">Recommendation</Heading>
             <Text>

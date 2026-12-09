@@ -13,12 +13,12 @@
  * rules in triage.js and works without Rovo. The Rovo agent only phrases
  * the result; it never decides it. No Forge LLM API is used anywhere.
  *
- * Phase 1 status: the live Jira read and the live Teamwork Graph read are
- * NOT wired yet. JIRA_LIVE and TWG_LIVE (in twg.js) are both false.
- * runTriage therefore works only when the caller supplies the issue
- * inline, or returns a clear LIVE_JIRA_READ_NOT_WIRED error. The panel
- * shows a labelled sample preview in that case. Phase 2 flips the flags
- * after the echo test and one curated query return real data.
+ * Phase 2, step 1 (9 Dec 2026): the live Jira read IS wired.
+ * JIRA_LIVE is true, so runTriage reads the real issue through
+ * requestJira and triages it. The live Teamwork Graph read is still
+ * NOT wired: TWG_LIVE (in twg.js) is false, so fetchTriageContext
+ * returns the empty stub context and the panel shows no goals,
+ * comments, pull requests or deployments until that step lands.
  */
 
 import api, { route } from '@forge/api';
@@ -27,9 +27,14 @@ import { triageIssue } from './triage';
 import { fetchTriageContext } from './twg';
 import { SAMPLE_ISSUE, SAMPLE_CONTEXT } from './sample-issue';
 
-// TODO(PHASE 2): set to true after the live Jira read is verified on the
-// dev site (one issue read through requestJira returns real data).
-const JIRA_LIVE = false;
+// Live Jira read is ON (phase 2, step 1, 9 Dec 2026). Verified live on
+// the dev site after deploy: the panel on KAN-1 must show the real
+// issue data. Rollback: flip back to false AND restore the panel's
+// sample preview (removed from the frontend in the same change) — a
+// flag flip alone only changes the panel's error, it does not restore
+// a working panel. A full rollback is redeploying v2.3.0 (commit
+// 0ea1e73).
+const JIRA_LIVE = true;
 
 /**
  * Extract plain text from a Jira description in Atlassian Document
@@ -55,8 +60,8 @@ function adfToText(node) {
 function toIssueShape(jiraIssue) {
   const fields = (jiraIssue && jiraIssue.fields) || {};
   return {
-    key: jiraIssue.key || null,
-    id: jiraIssue.id || null,
+    key: (jiraIssue && jiraIssue.key) || null,
+    id: (jiraIssue && jiraIssue.id) || null,
     summary: fields.summary || '',
     description: adfToText(fields.description),
     issueType: (fields.issuetype && fields.issuetype.name) || '',
@@ -75,13 +80,22 @@ function toIssueShape(jiraIssue) {
 
 /**
  * Read one issue through the Jira REST API as the current user.
- * Phase 2 only; unreachable while JIRA_LIVE is false.
+ *
+ * A non-OK response throws instead of returning an error body: without
+ * this check, toIssueShape would silently map a 404/403 error body to
+ * an all-empty issue and runTriage would return a plausible-looking
+ * but wrong triage for it. The throw surfaces in the panel as
+ * INVOKE_FAILED ("Could not load the triage context. Please try
+ * again.") and in `forge logs` with the HTTP status.
  */
 async function fetchIssueLive(apiClient, issueId) {
   const response = await apiClient.requestJira(
     route`/rest/api/3/issue/${issueId}`,
     { headers: { Accept: 'application/json' } }
   );
+  if (!response.ok) {
+    throw new Error(`Jira issue read failed for ${issueId}: HTTP ${response.status}`);
+  }
   return response.json();
 }
 
@@ -116,7 +130,7 @@ async function runTriage(input) {
     };
   }
 
-  // ---- Live path (phase 2 only, unreachable while JIRA_LIVE is false) ----
+  // ---- Live path (phase 2, step 1 — JIRA_LIVE is true) ----
   const jiraIssue = await fetchIssueLive(api.asUser(), issueId);
   const issue = toIssueShape(jiraIssue);
   const context = await fetchTriageContext(api.asUser(), issue);
