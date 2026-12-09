@@ -246,33 +246,254 @@ test('triage runs with no context', () => {
   assert.strictEqual(result.assignee.action, 'ask-lead');
 });
 
-// 8. Teamwork Graph query builders use the exact curated field names.
-test('twg query builders use curated fields and cap first at 25', () => {
-  assert.ok(twg.buildEchoQuery().includes('echo(myString: "Hello World!")'));
-  const goals = twg.buildWorkItemGoalsQuery('ari:cloud:jira::issue/123');
-  assert.ok(goals.includes('jiraWorkItemGoals'));
-  assert.ok(goals.includes('first: 25'));
-  assert.ok(twg.buildWorkItemCommentsQuery('x').includes('jiraWorkItemComments'));
-  assert.ok(twg.buildWorkItemCommentsQuery('x').includes('P30D'));
-  assert.ok(twg.buildLinkedPullRequestsQuery('x').includes('jiraWorkItemLinkedExternalPullRequests'));
-  assert.ok(twg.buildLinkedDeploymentsQuery('x').includes('jiraWorkItemLinkedExternalDeployments'));
-  assert.ok(twg.buildUserAssignedWorkItemsQuery('u').includes('atlassianUserAssignedJiraWorkItems'));
-  assert.ok(twg.buildGoalUpdatesQuery('g').includes('atlassianGoalUpdates'));
+// 8. Teamwork Graph query builders use named operations, variables
+//    and inline fragments (the API refuses anonymous operations).
+test('twg query builders use named operations, variables and fragments', () => {
+  const echo = twg.buildEchoQuery();
+  assert.strictEqual(echo.operationName, 'triage_echo');
+  assert.ok(echo.query.includes('query triage_echo'));
+  assert.ok(echo.query.includes('echo(myString: "Hello World!")'));
+  const goals = twg.buildWorkItemGoalsQuery('ari:cloud:jira:cloud-1:issue/10000');
+  assert.strictEqual(goals.operationName, 'triage_workItemGoals');
+  assert.ok(goals.query.includes('jiraWorkItemGoals'));
+  assert.ok(goals.query.includes('... on AtlassianGoal'));
+  assert.ok(goals.query.includes('name'));
+  assert.strictEqual(goals.variables.id, 'ari:cloud:jira:cloud-1:issue/10000');
+  assert.strictEqual(goals.variables.first, 25);
+  const comments = twg.buildWorkItemCommentsQuery('x');
+  assert.ok(comments.query.includes('jiraWorkItemComments'));
+  assert.ok(comments.query.includes('... on JiraWorkItemComment'));
+  assert.ok(comments.query.includes('content'));
+  assert.ok(comments.query.includes('createdAt'));
+  assert.strictEqual(comments.variables.since, 'P30D');
+  assert.ok(twg.buildLinkedPullRequestsQuery('x').query.includes('jiraWorkItemLinkedExternalPullRequests'));
+  assert.ok(twg.buildLinkedPullRequestsQuery('x').query.includes('... on ExternalPullRequest'));
+  assert.ok(twg.buildLinkedDeploymentsQuery('x').query.includes('jiraWorkItemLinkedExternalDeployments'));
+  assert.ok(twg.buildUserAssignedWorkItemsQuery('u').query.includes('atlassianUserAssignedJiraWorkItems'));
+  assert.ok(twg.buildGoalUpdatesQuery('g').query.includes('atlassianGoalUpdates'));
+  assert.strictEqual(
+    twg.workItemAri('cloud-1', '10000'),
+    'ari:cloud:jira:cloud-1:issue/10000'
+  );
   assert.strictEqual(
     twg.userAriFromAccountId('abc123'),
     'ari:cloud:identity::user/abc123'
   );
 });
 
-// 9. Teamwork Graph fetch is stubbed in phase 1 (no network, no auth).
-asyncTest('twg fetch returns a stub context while TWG_LIVE is false', async () => {
-  assert.strictEqual(twg.TWG_LIVE, false);
-  const context = await twg.fetchTriageContext(null, { id: '123' });
-  assert.strictEqual(context.live, false);
+// Helpers for the live-path tests below: a fake TWG API client that
+// answers canned GraphQL bodies per operation name, and a Relay
+// connection builder.
+function fakeTwgClient(respond) {
+  return {
+    requestTeamworkGraph: async (query, variables, operationName) => ({
+      ok: true,
+      status: 200,
+      json: async () => respond(operationName, variables),
+    }),
+  };
+}
+function connection(nodes) {
+  return {
+    edges: nodes.map((node) => ({ node })),
+    pageInfo: { hasNextPage: false, endCursor: null },
+  };
+}
+
+// 9. TWG_LIVE is true now: without an API client (or without a
+//    cloudId / numeric issue id) the fetch degrades to a noted stub
+//    and makes no network call.
+asyncTest('twg fetch degrades without a client, cloudId or issue id', async () => {
+  assert.strictEqual(twg.TWG_LIVE, true);
+  const noClient = await twg.fetchTriageContext(null, { id: '10000' }, 'cloud-1');
+  assert.strictEqual(noClient.live, false);
+  assert.deepStrictEqual(noClient.goals, []);
+  assert.ok(noClient.note.includes('no API client'));
+  assert.strictEqual(noClient.sources.goals, 'skipped');
+  const mustNotCall = fakeTwgClient(() => {
+    throw new Error('must not be called');
+  });
+  const noCloud = await twg.fetchTriageContext(mustNotCall, { id: '10000' }, null);
+  assert.ok(noCloud.note.includes('site ID'));
+  const noId = await twg.fetchTriageContext(mustNotCall, { key: 'KAN-1' }, 'cloud-1');
+  assert.ok(noId.note.includes('numeric ID'));
+});
+
+// 10. Live path end to end with a fake API client: echo, goals,
+//     comments, PRs, deployments, assignee workload (OPEN items only)
+//     and team members with real workload counts.
+asyncTest('twg live path maps real graph shapes', async () => {
+  const client = fakeTwgClient((op, vars) => {
+    switch (op) {
+      case 'triage_echo':
+        return { data: { echo: 'Hello World!' } };
+      case 'triage_workItemGoals':
+        return { data: { jiraWorkItemGoals: connection([{ id: 'ari:goal/G-1', name: 'Ship v2', url: 'https://kuilxhaia.atlassian.net/goals/G-1' }]) } };
+      case 'triage_workItemComments':
+        return { data: { jiraWorkItemComments: connection([{ id: 'c-1', content: 'Decided: use approach X.', createdAt: daysAgo(1), author: { name: 'Kuil', accountId: 'u-kuil' } }]) } };
+      case 'triage_linkedPullRequests':
+        return { data: { jiraWorkItemLinkedExternalPullRequests: connection([{ id: 'pr-1', title: 'Fix checkout', status: 'OPEN' }]) } };
+      case 'triage_linkedDeployments':
+        return { data: { jiraWorkItemLinkedExternalDeployments: connection([]) } };
+      case 'triage_assignedWork': {
+        if (vars.userId === 'ari:cloud:identity::user/u-assignee') {
+          return { data: { atlassianUserAssignedJiraWorkItems: connection([
+            { id: 'i-1', key: 'KAN-2', status: { name: 'In Progress' } },
+            { id: 'i-2', key: 'KAN-3', status: { name: 'To Do' } },
+            { id: 'i-3', key: 'KAN-4', status: { name: 'Done' } },
+          ]) } };
+        }
+        if (vars.userId === 'ari:cloud:identity::user/u1') {
+          return { data: { atlassianUserAssignedJiraWorkItems: connection([{ id: 'i-5', key: 'KAN-5', status: { name: 'To Do' } }]) } };
+        }
+        if (vars.userId === 'ari:cloud:identity::user/u2') {
+          return { data: { atlassianUserAssignedJiraWorkItems: connection([
+            { id: 'i-6', key: 'KAN-6', status: { name: 'To Do' } },
+            { id: 'i-7', key: 'KAN-7', status: { name: 'In Progress' } },
+            { id: 'i-8', key: 'KAN-8', status: { name: 'To Do' } },
+          ]) } };
+        }
+        return { data: { atlassianUserAssignedJiraWorkItems: connection([]) } };
+      }
+      case 'triage_userTeams':
+        return { data: { atlassianUserInTeams: connection([{ id: 'ari:cloud:identity::team/t-1', displayName: 'Squad' }]) } };
+      case 'triage_teamMembers':
+        return { data: { atlassianTeamMembers: connection([
+          { id: 'ari:cloud:identity::user/u1', accountId: 'u1', name: 'Uma' },
+          { id: 'ari:cloud:identity::user/u2', accountId: 'u2', name: 'Vic' },
+        ]) } };
+      default:
+        return { data: {} };
+    }
+  });
+  const issue = {
+    id: '10000',
+    key: 'KAN-1',
+    summary: 'Create your first tasks',
+    description: '',
+    issueType: 'Task',
+    status: 'To Do',
+    priority: 'High',
+    assignee: { accountId: 'u-assignee', displayName: 'Kuil Haia' },
+    updated: daysAgo(1),
+    created: daysAgo(2),
+  };
+  const context = await twg.fetchTriageContext(client, issue, 'cloud-1');
+  assert.strictEqual(context.live, true);
+  assert.strictEqual(context.note, null);
+  assert.deepStrictEqual(context.sources, { goals: 'ok', comments: 'ok', pullRequests: 'ok', deployments: 'ok', workload: 'ok' });
+  assert.strictEqual(context.goals[0].name, 'Ship v2');
+  assert.strictEqual(context.goals[0].url, 'https://kuilxhaia.atlassian.net/goals/G-1');
+  assert.strictEqual(context.comments[0].content, 'Decided: use approach X.');
+  assert.strictEqual(context.comments[0].created, daysAgo(1));
+  assert.strictEqual(context.comments[0].authorName, 'Kuil');
+  assert.strictEqual(context.pullRequests[0].state, 'OPEN');
+  assert.deepStrictEqual(context.deployments, []);
+  // Assignee workload counts OPEN items only: 2 of 3 (one is Done).
+  assert.strictEqual(context.assigneeWorkload.activeCount, 2);
+  assert.deepStrictEqual(context.teamWorkloads, [
+    { accountId: 'u1', displayName: 'Uma', activeCount: 1 },
+    { accountId: 'u2', displayName: 'Vic', activeCount: 3 },
+  ]);
+  // Triage on the live context: goal linked, recent activity, one
+  // OPEN PR with no deployment -> awaiting-deploy only; High stands.
+  const result = triageIssue(issue, context, NOW);
+  assert.strictEqual(result.score, 1);
+  assert.strictEqual(result.recommendedPriority, 'High');
+  assert.strictEqual(result.priorityChanged, false);
+  assert.ok(result.signals.some((signal) => signal.id === 'awaiting-deploy'));
+  assert.strictEqual(result.assignee.action, 'keep');
+});
+
+// 11. A failed goals query is reported, never mistaken for "no goals":
+//     the no-goal-link signal is suppressed for that source.
+asyncTest('twg goals failure is reported, not mistaken for no goals', async () => {
+  const client = fakeTwgClient((op) => {
+    if (op === 'triage_echo') return { data: { echo: 'Hello World!' } };
+    if (op === 'triage_workItemGoals') {
+      return { errors: [{ message: 'Field jiraWorkItemGoals failed: scope not granted' }] };
+    }
+    const field = {
+      triage_workItemComments: 'jiraWorkItemComments',
+      triage_linkedPullRequests: 'jiraWorkItemLinkedExternalPullRequests',
+      triage_linkedDeployments: 'jiraWorkItemLinkedExternalDeployments',
+    }[op];
+    return { data: { [field]: connection([]) } };
+  });
+  const issue = {
+    id: '10000',
+    key: 'KAN-1',
+    summary: 'Create your first tasks',
+    description: '',
+    issueType: 'Task',
+    status: 'To Do',
+    priority: 'Medium',
+    assignee: null,
+    updated: daysAgo(1),
+    created: daysAgo(2),
+  };
+  const context = await twg.fetchTriageContext(client, issue, 'cloud-1');
+  assert.strictEqual(context.sources.goals, 'error');
+  assert.strictEqual(context.sources.comments, 'ok');
   assert.deepStrictEqual(context.goals, []);
-  assert.deepStrictEqual(context.comments, []);
-  assert.strictEqual(context.assigneeWorkload, null);
-  assert.ok(context.note.includes('not wired yet'));
+  assert.ok(context.note.includes('goals'));
+  const result = triageIssue(issue, context, NOW);
+  assert.ok(!result.signals.some((signal) => signal.id === 'no-goal-link'));
+  assert.strictEqual(result.score, 0);
+});
+
+// 12. An echo failure marks every source as error (connectivity, not
+//     an empty graph).
+asyncTest('twg echo failure marks every source as error', async () => {
+  const client = fakeTwgClient((op) => {
+    if (op === 'triage_echo') return { errors: [{ message: 'Service unavailable' }] };
+    return { data: {} };
+  });
+  const context = await twg.fetchTriageContext(client, { id: '10000', key: 'KAN-1' }, 'cloud-1');
+  assert.strictEqual(context.live, true);
+  assert.deepStrictEqual(context.goals, []);
+  assert.ok(context.note.includes('echo'));
+  assert.strictEqual(context.sources.goals, 'error');
+  assert.strictEqual(context.sources.workload, 'error');
+});
+
+// 13. The stale check ignores comment dates when the comments read
+//     failed (a recent comment the API could not return must not make
+//     a quiet issue look fresh).
+test('stale check ignores comment dates when the comments read failed', () => {
+  const issue = {
+    key: 'KAN-9',
+    summary: 'Review the onboarding copy',
+    description: '',
+    issueType: 'Task',
+    status: 'To Do',
+    priority: 'Low',
+    assignee: null,
+    updated: daysAgo(10),
+    created: daysAgo(30),
+  };
+  const base = {
+    live: true,
+    goals: [{ id: 'g-1' }],
+    comments: [{ created: daysAgo(1) }],
+    pullRequests: [],
+    deployments: [],
+    assigneeWorkload: null,
+    teamWorkloads: [],
+    note: null,
+  };
+  const withComments = {
+    ...base,
+    sources: { goals: 'ok', comments: 'ok', pullRequests: 'ok', deployments: 'ok', workload: 'skipped' },
+  };
+  const commentsFailed = {
+    ...base,
+    sources: { ...withComments.sources, comments: 'error' },
+  };
+  const fresh = triageIssue(issue, withComments, NOW);
+  assert.ok(!fresh.signals.some((signal) => signal.id === 'stale'));
+  const stale = triageIssue(issue, commentsFailed, NOW);
+  assert.ok(stale.signals.some((signal) => signal.id === 'stale'));
 });
 
 (async () => {

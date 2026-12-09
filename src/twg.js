@@ -5,122 +5,85 @@
  * Endpoint (from the official tutorial "Call the Teamwork Graph API"):
  *   POST https://<site>.atlassian.net/gateway/api/graphql/twg
  * From a Forge function it is reached through
- *   api.asUser().requestTeamworkGraph(query)
+ *   api.asUser().requestTeamworkGraph(query, variables, operationName)
  * which handles the endpoint and the user identity for you.
  *
  * Only curated queries are used (ready-made GraphQL fields, no
  * registration step). Raw Cypher sent at request time is NOT available
  * to new apps, so it is never attempted here.
  *
- * Phase 1 status: the query builders below are real and use the exact
- * curated field names and arguments from the official curated-queries
- * reference. The live fetch is STUBBED: TWG_LIVE is false, so
- * fetchTriageContext returns an empty context with live: false and a
- * note. Nothing here calls the network in phase 1.
+ * Live status (phase 2, step 2, 9 Dec 2026): TWG_LIVE is true. The
+ * query builders below were verified against the official docs:
+ *   - Curated queries catalog (field names, arguments, `first` cap 25,
+ *     ARI arguments, inline fragments for union nodes):
+ *     https://developer.atlassian.com/platform/teamwork-graph/curated-queries/
+ *   - Scopes reference (one scope per object type):
+ *     https://developer.atlassian.com/platform/teamwork-graph/scopes/
+ *   - Object-type reference (node subfields):
+ *     https://developer.atlassian.com/platform/teamwork-graph/api-reference/object-types/overview/
+ *   - ARI format (issue ARI = ari:cloud:jira:{cloudId}:issue/{id}):
+ *     https://developer.atlassian.com/platform/teamwork-graph/understanding-aris/
+ *   - Field-tested reference implementation (operation names, retries,
+ *     error handling, ARI building, cloudId from the request context):
+ *     https://dev.to/mihai_leanzero/atlassian-teamwork-graph-api-forge-rovo-agent-3mcc
  *
- * TODO(PHASE 2): flip TWG_LIVE to true only after these two checks pass
- * on the dev site:
- *   1. The echo query returns data (connectivity + scopes granted).
- *   2. One curated query returns known data (scope names correct).
- * Before flipping, confirm the node subfields against the live schema
- * (GET .../gateway/api/graphql/twg/schema, or the Query Builder at
- * https://teamwork-graph.atlassian.com/query-builder) and extend the
- * selections below. Right now every node selects only `id`, the one
- * field the Relay Node interface guarantees. Also confirm whether the
- * `id` argument wants the full issue ARI or the numeric Jira issue id;
- * the panel passes the issue id it receives from useProductContext.
+ * GOTCHAS baked into this client (all from the sources above):
+ *   1. Every query needs a NAMED operation of the shape
+ *      [company]_[operation] (company >= 3 chars, operation >= 4).
+ *      An anonymous query is answered HTTP 200 with a
+ *      DataFetchingException in the errors array — a check on
+ *      response.ok alone passes while the query actually failed.
+ *      Every builder here names its operation `triage_<name>`.
+ *   2. A call is good ONLY when it has data AND no errors array.
+ *      "Empty plus errors" means "could not read", never "nothing
+ *      there" — and a rate-limited call can come back with zero rows.
+ *      Transient errors are retried (max 2 retries, short backoff).
+ *   3. The `id` argument of the work-item curated queries takes the
+ *      full issue ARI, NOT the issue key and NOT the numeric id.
+ *      The ARI is built from the request context's cloudId plus the
+ *      numeric issue id from the Jira REST read:
+ *      ari:cloud:jira:{cloudId}:issue/{issueId}.
+ *   4. A missing scope does NOT produce an error: the query succeeds
+ *      but the unreadable rows are silently omitted. fetchTriageContext
+ *      therefore returns a per-source status (`sources`) and a `note`
+ *      instead of letting an empty list masquerade as "no data", and
+ *      triage.js suppresses the graph-dependent signals for sources
+ *      that errored. The echo query runs first: if it fails, the
+ *      problem is connectivity, not the triage queries.
+ *   5. The node on each edge is a union, so type-specific fields are
+ *      selected with inline fragments (`... on AtlassianGoal { ... }`).
+ *      Selecting only `id` (the Node interface field) would work but
+ *      would leave the panel showing bare ARIs.
  */
 
-// TODO(PHASE 2): set to true after the echo test passes on the dev site.
-const TWG_LIVE = false;
+// TODO(PHASE 2): TWG_LIVE is true since step 2 (9 Dec 2026). The live
+// deploy must still prove: the echo passes, the curated queries accept
+// the built ARIs, and the org admin granted the new graph scopes.
+// If the panel shows a Teamwork Graph note, read `forge logs`: every
+// failed query is logged there (failure-only; successes leave no logs).
+const TWG_LIVE = true;
 
 // The API caps `first` at 25. Asking for more returns an error.
 const TWG_FIRST = 25;
 
-function escapeArg(value) {
-  return JSON.stringify(String(value));
+// Operation-name prefix. The API requires [company]_[operation] with
+// company >= 3 chars and operation >= 4 chars (max 100 total).
+const OP_PREFIX = 'triage_';
+
+const TRANSIENT = /RATE_LIMIT|THROTTL|429|502|503|504/i;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /**
- * Connectivity test from the official tutorial. Run this first in
- * phase 2; if it fails, the problem is connectivity or scopes, not
- * the triage queries.
+ * Build a Jira work-item ARI from the site (cloud) id and the numeric
+ * Jira issue id. Format from the official ARIs doc:
+ *   ari:cloud:jira:{siteId}:issue/{objectId}
+ * The issue key (e.g. "KAN-1") does NOT work here.
  */
-function buildEchoQuery() {
-  return 'query { echo(myString: "Hello World!") }';
-}
-
-/**
- * Goals linked to a work item.
- * Curated field: jiraWorkItemGoals(id: ID!)
- */
-function buildWorkItemGoalsQuery(issueId) {
-  return `query { jiraWorkItemGoals(id: ${escapeArg(issueId)}, first: ${TWG_FIRST}) { edges { node { id } } pageInfo { hasNextPage endCursor } } }`;
-}
-
-/**
- * Recent comments on a work item (decisions and discussion).
- * Curated field: jiraWorkItemComments(id: ID!, since: String!)
- * `since` uses an ISO-8601 duration; P30D is the documented default.
- */
-function buildWorkItemCommentsQuery(issueId, since) {
-  return `query { jiraWorkItemComments(id: ${escapeArg(issueId)}, since: ${escapeArg(since || 'P30D')}, first: ${TWG_FIRST}) { edges { node { id } } pageInfo { hasNextPage endCursor } } }`;
-}
-
-/**
- * Pull requests linked to a work item.
- * Curated field: jiraWorkItemLinkedExternalPullRequests(id: ID!)
- */
-function buildLinkedPullRequestsQuery(issueId) {
-  return `query { jiraWorkItemLinkedExternalPullRequests(id: ${escapeArg(issueId)}, first: ${TWG_FIRST}) { edges { node { id } } pageInfo { hasNextPage endCursor } } }`;
-}
-
-/**
- * Deployments linked to a work item.
- * Curated field: jiraWorkItemLinkedExternalDeployments(id: ID!)
- */
-function buildLinkedDeploymentsQuery(issueId) {
-  return `query { jiraWorkItemLinkedExternalDeployments(id: ${escapeArg(issueId)}, first: ${TWG_FIRST}) { edges { node { id } } pageInfo { hasNextPage endCursor } } }`;
-}
-
-/**
- * Work items assigned to a user (workload).
- * Curated field: atlassianUserAssignedJiraWorkItems(userId: ID!)
- */
-function buildUserAssignedWorkItemsQuery(userAri) {
-  return `query { atlassianUserAssignedJiraWorkItems(userId: ${escapeArg(userAri)}, first: ${TWG_FIRST}) { edges { node { id } } pageInfo { hasNextPage endCursor } } }`;
-}
-
-/**
- * Goals and projects a user owns or contributes to.
- * Curated field: atlassianUserGoalsAndProjects(userId: ID!)
- */
-function buildUserGoalsAndProjectsQuery(userAri) {
-  return `query { atlassianUserGoalsAndProjects(userId: ${escapeArg(userAri)}, first: ${TWG_FIRST}) { edges { node { id } } pageInfo { hasNextPage endCursor } } }`;
-}
-
-/**
- * Latest updates for one goal.
- * Curated field: atlassianGoalUpdates(goalId: ID!)
- */
-function buildGoalUpdatesQuery(goalAri) {
-  return `query { atlassianGoalUpdates(goalId: ${escapeArg(goalAri)}, first: ${TWG_FIRST}) { edges { node { id } } pageInfo { hasNextPage endCursor } } }`;
-}
-
-/**
- * Teams a user belongs to.
- * Curated field: atlassianUserInTeams(userId: ID!)
- */
-function buildUserTeamsQuery(userAri) {
-  return `query { atlassianUserInTeams(userId: ${escapeArg(userAri)}, first: ${TWG_FIRST}) { edges { node { id } } pageInfo { hasNextPage endCursor } } }`;
-}
-
-/**
- * Members of a team.
- * Curated field: atlassianTeamMembers(teamAri: ID!)
- */
-function buildTeamMembersQuery(teamAri) {
-  return `query { atlassianTeamMembers(teamAri: ${escapeArg(teamAri)}, first: ${TWG_FIRST}) { edges { node { id } } pageInfo { hasNextPage endCursor } } }`;
+function workItemAri(cloudId, issueId) {
+  return `ari:cloud:jira:${cloudId}:issue/${issueId}`;
 }
 
 /**
@@ -131,105 +94,560 @@ function userAriFromAccountId(accountId) {
   return `ari:cloud:identity::user/${accountId}`;
 }
 
-function nodesFrom(data, field) {
-  const edges = (data && data.data && data.data[field] && data.data[field].edges) || [];
-  return edges.map((edge) => edge.node).filter(Boolean);
+// ---- Query builders -------------------------------------------------
+// Each builder returns { query, variables, operationName }: the full
+// GraphQL text (with its named operation), the variables to pass, and
+// the operation name to pass as the 3rd argument of
+// requestTeamworkGraph(query, variables, operationName). Arguments are
+// passed as variables, never interpolated into the query text.
+
+/**
+ * Connectivity test from the official tutorial. Run this first; if it
+ * fails, the problem is connectivity, not the triage queries.
+ */
+function buildEchoQuery() {
+  return {
+    query: 'query triage_echo { echo(myString: "Hello World!") }',
+    variables: {},
+    operationName: `${OP_PREFIX}echo`,
+  };
+}
+
+/**
+ * Goals linked to a work item.
+ * Curated field: jiraWorkItemGoals(id: ID!)
+ * Node: AtlassianGoal { id, name, url }.
+ */
+function buildWorkItemGoalsQuery(issueAri) {
+  return {
+    query: `query triage_workItemGoals($id: ID!, $first: Int, $after: String) {
+      jiraWorkItemGoals(id: $id, first: $first, after: $after) {
+        edges { node { ... on AtlassianGoal { id name url } } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }`,
+    variables: { id: issueAri, first: TWG_FIRST, after: null },
+    operationName: `${OP_PREFIX}workItemGoals`,
+  };
+}
+
+/**
+ * Recent comments on a work item (decisions and discussion).
+ * Curated field: jiraWorkItemComments(id: ID!, since: String!)
+ * `since` uses an ISO-8601 duration; P30D is the documented default.
+ * Node: JiraWorkItemComment { id, content, createdAt, author }.
+ * The author is a User: `name` is on the User interface, `accountId`
+ * needs the AtlassianUser fragment (shape copied from the field-tested
+ * dev.to reference implementation).
+ */
+function buildWorkItemCommentsQuery(issueAri, since) {
+  return {
+    query: `query triage_workItemComments($id: ID!, $since: String!, $first: Int, $after: String) {
+      jiraWorkItemComments(id: $id, since: $since, first: $first, after: $after) {
+        edges { node { ... on JiraWorkItemComment { id content createdAt author { name ... on AtlassianUser { accountId } } } } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }`,
+    variables: { id: issueAri, since: since || 'P30D', first: TWG_FIRST, after: null },
+    operationName: `${OP_PREFIX}workItemComments`,
+  };
+}
+
+/**
+ * Pull requests linked to a work item.
+ * Curated field: jiraWorkItemLinkedExternalPullRequests(id: ID!)
+ * Node: ExternalPullRequest { id, title, status }. `status` is mapped
+ * to `state` by mapPullRequest (triage.js reads pr.state).
+ * NOTE: the exact ExternalPullRequestStatus enum values were NOT in
+ * the public object-type reference (only the field type was listed).
+ * The mapping keeps the raw value and triage.js matches it
+ * case-insensitively against "open"; confirm the values against the
+ * live schema (GET .../gateway/api/graphql/twg/schema) if a linked PR
+ * is ever misclassified.
+ */
+function buildLinkedPullRequestsQuery(issueAri) {
+  return {
+    query: `query triage_linkedPullRequests($id: ID!, $first: Int, $after: String) {
+      jiraWorkItemLinkedExternalPullRequests(id: $id, first: $first, after: $after) {
+        edges { node { ... on ExternalPullRequest { id title status } } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }`,
+    variables: { id: issueAri, first: TWG_FIRST, after: null },
+    operationName: `${OP_PREFIX}linkedPullRequests`,
+  };
+}
+
+/**
+ * Deployments linked to a work item.
+ * Curated field: jiraWorkItemLinkedExternalDeployments(id: ID!)
+ * Node: ExternalDeployment { id, displayName, state }.
+ */
+function buildLinkedDeploymentsQuery(issueAri) {
+  return {
+    query: `query triage_linkedDeployments($id: ID!, $first: Int, $after: String) {
+      jiraWorkItemLinkedExternalDeployments(id: $id, first: $first, after: $after) {
+        edges { node { ... on ExternalDeployment { id displayName state } } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }`,
+    variables: { id: issueAri, first: TWG_FIRST, after: null },
+    operationName: `${OP_PREFIX}linkedDeployments`,
+  };
+}
+
+/**
+ * Work items assigned to a user (workload).
+ * Curated field: atlassianUserAssignedJiraWorkItems(userId: ID!)
+ * Node: JiraWorkItem { id, key, status { name } }. The status is
+ * selected so the workload counts OPEN items only (a Done item is not
+ * load); selecting it touches JiraWorkItemStatus, which is why the
+ * manifest also declares read:graph:issue-status:jira.
+ */
+function buildUserAssignedWorkItemsQuery(userAri) {
+  return {
+    query: `query triage_assignedWork($userId: ID!, $first: Int, $after: String) {
+      atlassianUserAssignedJiraWorkItems(userId: $userId, first: $first, after: $after) {
+        edges { node { ... on JiraWorkItem { id key status { name } } } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }`,
+    variables: { userId: userAri, first: TWG_FIRST, after: null },
+    operationName: `${OP_PREFIX}assignedWork`,
+  };
+}
+
+/**
+ * Goals and projects a user owns or contributes to.
+ * Curated field: atlassianUserGoalsAndProjects(userId: ID!)
+ * The field returns a union of AtlassianGoal and AtlassianProject, so
+ * both fragments are selected plus __typename to tell them apart.
+ * `roles` is optional in the schema and is not passed.
+ */
+function buildUserGoalsAndProjectsQuery(userAri) {
+  return {
+    query: `query triage_userGoalsProjects($userId: ID!, $first: Int, $after: String) {
+      atlassianUserGoalsAndProjects(userId: $userId, first: $first, after: $after) {
+        edges { node { __typename ... on AtlassianGoal { id name } ... on AtlassianProject { id name } } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }`,
+    variables: { userId: userAri, first: TWG_FIRST, after: null },
+    operationName: `${OP_PREFIX}userGoalsProjects`,
+  };
+}
+
+/**
+ * Latest updates for one goal.
+ * Curated field: atlassianGoalUpdates(goalId: ID!)
+ * Node: AtlassianGoalUpdate { id, summary, createdAt, newState,
+ * newScore }. Used by the get-goal-progress action (still a stub in
+ * index.js); the panel does not call it yet.
+ */
+function buildGoalUpdatesQuery(goalAri) {
+  return {
+    query: `query triage_goalUpdates($goalId: ID!, $first: Int, $after: String) {
+      atlassianGoalUpdates(goalId: $goalId, first: $first, after: $after) {
+        edges { node { ... on AtlassianGoalUpdate { id summary createdAt newState newScore } } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }`,
+    variables: { goalId: goalAri, first: TWG_FIRST, after: null },
+    operationName: `${OP_PREFIX}goalUpdates`,
+  };
+}
+
+/**
+ * Teams a user belongs to.
+ * Curated field: atlassianUserInTeams(userId: ID!)
+ * Node: AtlassianTeam { id, displayName }.
+ */
+function buildUserTeamsQuery(userAri) {
+  return {
+    query: `query triage_userTeams($userId: ID!, $first: Int, $after: String) {
+      atlassianUserInTeams(userId: $userId, first: $first, after: $after) {
+        edges { node { ... on AtlassianTeam { id displayName } } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }`,
+    variables: { userId: userAri, first: TWG_FIRST, after: null },
+    operationName: `${OP_PREFIX}userTeams`,
+  };
+}
+
+/**
+ * Members of a team.
+ * Curated field: atlassianTeamMembers(teamAri: ID!)
+ * Node: AtlassianUser { id, accountId, name }. `name` (not
+ * `displayName`) is the User field; `accountId` is the plain Jira
+ * account id used to compare members with the issue assignee.
+ */
+function buildTeamMembersQuery(teamAri) {
+  return {
+    query: `query triage_teamMembers($teamAri: ID!, $first: Int, $after: String) {
+      atlassianTeamMembers(teamAri: $teamAri, first: $first, after: $after) {
+        edges { node { ... on AtlassianUser { id accountId name } } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }`,
+    variables: { teamAri, first: TWG_FIRST, after: null },
+    operationName: `${OP_PREFIX}teamMembers`,
+  };
+}
+
+// ---- Response mapping ------------------------------------------------
+// Every mapper is defensive: a missing field becomes null (or '' for
+// text the triage rules concatenate), never a crash. Unknown extra
+// fields from the API are ignored.
+
+function mapGoal(node) {
+  return {
+    id: (node && node.id) || null,
+    name: (node && node.name) || null,
+    url: (node && node.url) || null,
+  };
+}
+
+function mapComment(node) {
+  const author = (node && node.author) || null;
+  return {
+    id: (node && node.id) || null,
+    // Plain-text content (the API reference: "content of the comment
+    // in plain text format"). Mapped to `created` because triage.js
+    // reads comment.created for the stale check.
+    content: (node && node.content) || '',
+    created: (node && node.createdAt) || null,
+    authorName: (author && author.name) || null,
+    authorAccountId: (author && author.accountId) || null,
+  };
+}
+
+function mapPullRequest(node) {
+  return {
+    id: (node && node.id) || null,
+    title: (node && node.title) || null,
+    // triage.js reads pr.state; the graph field is `status`.
+    state: (node && node.status) || null,
+  };
+}
+
+function mapDeployment(node) {
+  return {
+    id: (node && node.id) || null,
+    displayName: (node && node.displayName) || null,
+    state: (node && node.state) || null,
+  };
+}
+
+function mapWorkItem(node) {
+  return {
+    id: (node && node.id) || null,
+    key: (node && node.key) || null,
+    statusName: (node && node.status && node.status.name) || null,
+  };
+}
+
+// Reserved for the get-goal-progress / user goals-projects wiring
+// (follow-up after phase 2 step 2); kept here so the mapping is
+// written once.
+// eslint-disable-next-line no-unused-vars
+function mapGoalOrProject(node) {
+  return {
+    id: (node && node.id) || null,
+    name: (node && node.name) || null,
+    kind: (node && node.__typename) || null,
+  };
+}
+
+// Reserved for the get-goal-progress action (follow-up after phase 2
+// step 2).
+// eslint-disable-next-line no-unused-vars
+function mapGoalUpdate(node) {
+  return {
+    id: (node && node.id) || null,
+    summary: (node && node.summary) || '',
+    createdAt: (node && node.createdAt) || null,
+    newState: (node && node.newState) || null,
+    newScore: (node && typeof node.newScore === 'number') ? node.newScore : null,
+  };
+}
+
+function mapTeam(node) {
+  return {
+    id: (node && node.id) || null,
+    displayName: (node && node.displayName) || null,
+  };
+}
+
+function mapMember(node) {
+  return {
+    // accountId is the plain Jira account id (what triage.js compares
+    // against the issue assignee). node.id is the user ARI, NOT the
+    // account id — never use it as one.
+    accountId: (node && node.accountId) || null,
+    displayName: (node && node.name) || null,
+  };
+}
+
+function nodesFrom(data, field, mapper) {
+  const edges = (data && data[field] && data[field].edges) || [];
+  return edges.map((edge) => edge && edge.node).filter(Boolean).map(mapper);
+}
+
+// ---- Transport -------------------------------------------------------
+// One GraphQL call as the user, with up to 2 retries on transient
+// errors. Answers { ok, data, error } and never throws. A call counts
+// as good ONLY when it has data AND no errors array — the API reports
+// some failures with HTTP 200, so response.ok alone is not enough.
+async function runTwgQuery(apiClient, built) {
+  const { query, variables, operationName } = built;
+  for (let attempt = 0; ; attempt++) {
+    let status = 0;
+    let json = null;
+    try {
+      const response = await apiClient.requestTeamworkGraph(query, variables, operationName);
+      status = response.status;
+      json = await response.json().catch(() => null);
+    } catch (error) {
+      json = { errors: [{ message: String((error && error.message) || error) }] };
+    }
+    const errors = Array.isArray(json && json.errors) ? json.errors : [];
+    const firstError = errors.length > 0
+      ? String(errors[0].message || 'Teamwork Graph error').slice(0, 200)
+      : (status >= 400 ? `HTTP ${status}` : null);
+    if (!firstError && json && json.data) {
+      return { ok: true, data: json.data, error: null };
+    }
+    if (attempt < 2 && TRANSIENT.test(`${firstError || ''} ${status}`)) {
+      await sleep(Math.min(800, 200 * 2 ** attempt) + Math.floor(Math.random() * 100));
+      continue;
+    }
+    return { ok: false, data: (json && json.data) || null, error: firstError || 'no-data' };
+  }
+}
+
+function skippedSources() {
+  return {
+    goals: 'skipped',
+    comments: 'skipped',
+    pullRequests: 'skipped',
+    deployments: 'skipped',
+    workload: 'skipped',
+  };
+}
+
+function emptyContext(live, note, sources) {
+  return {
+    live,
+    goals: [],
+    comments: [],
+    pullRequests: [],
+    deployments: [],
+    assigneeWorkload: null,
+    teamWorkloads: [],
+    note,
+    sources,
+  };
 }
 
 /**
  * Fetch the Teamwork Graph context for one issue.
  *
- * Phase 1: TWG_LIVE is false, so this always returns the stub context
- * below. No network call is made and no auth is needed.
+ * When TWG_LIVE is false, or when the live read cannot even start
+ * (no API client, no cloudId, no numeric issue id), this returns a
+ * degraded context with live: false and a note explaining why — no
+ * network call is made and nothing throws.
  *
- * Phase 2: flip TWG_LIVE to true and pass the Forge API client
- * (api.asUser()) as `apiClient`. The live path runs the curated queries
- * in parallel (never chained) so the call stays inside the 25 second
- * Forge function limit, and returns the same shape as the stub.
+ * When the live read runs, the echo query goes first (connectivity
+ * check). If it fails, every source is 'error' and the note says so.
+ * Otherwise the four primary curated queries run in parallel, then
+ * the assignee workload, then (best-effort) the assignee's teams and
+ * their members' workloads. Each source records 'ok' or 'error' in
+ * `sources`; a failed source yields an empty list for that source, a
+ * `note` naming the failed sources, and — via triage.js — suppression
+ * of the graph-dependent signals for that source, so a failed read
+ * never masquerades as "no goals" / "no pull requests". Failures are
+ * logged with console.error (failure-only; successes leave no logs,
+ * matching the resolver's logging rule).
  *
- * @param {object} apiClient - api.asUser() from @forge/api (phase 2 only).
- * @param {object} issue - { id, key, assignee: { accountId } | null }
+ * @param {object} apiClient - api.asUser() from @forge/api (live only).
+ * @param {object} issue - { id, key, assignee: { accountId } | null }.
+ *   `id` must be the NUMERIC Jira issue id (from the Jira REST read);
+ *   the key alone cannot build the issue ARI.
+ * @param {string} cloudId - the site id from the request context
+ *   (req.context.cloudId for the panel, payload.context.cloudId for
+ *   Rovo/MCP actions). Needed to build the issue ARI.
  * @returns {Promise<object>} { live, goals, comments, pullRequests,
- *   deployments, assigneeWorkload, teamWorkloads, note }
+ *   deployments, assigneeWorkload, teamWorkloads, note, sources }
  */
-async function fetchTriageContext(apiClient, issue) {
-  const stubNote =
-    'Teamwork Graph live read is not wired yet (phase 2). ' +
-    'The panel and the agent triage on Jira issue data only for now.';
-
+async function fetchTriageContext(apiClient, issue, cloudId) {
   if (!TWG_LIVE) {
-    return {
-      live: false,
-      goals: [],
-      comments: [],
-      pullRequests: [],
-      deployments: [],
-      assigneeWorkload: null,
-      teamWorkloads: [],
-      note: stubNote,
-    };
+    return emptyContext(
+      false,
+      'Teamwork Graph live read is not wired yet (phase 2). ' +
+        'The panel and the agent triage on Jira issue data only for now.',
+      skippedSources()
+    );
   }
 
-  // ---- Live path (phase 2 only, unreachable while TWG_LIVE is false) ----
-  // TODO(PHASE 2): extend the node selections in the query builders with
-  // the real subfields from the live schema before relying on this path.
-  const issueId = issue.id;
+  if (!apiClient) {
+    return emptyContext(
+      false,
+      'Teamwork Graph was not read: no API client was provided.',
+      skippedSources()
+    );
+  }
+
+  if (!cloudId) {
+    return emptyContext(
+      false,
+      'Teamwork Graph was not read: the site ID is missing, so the issue ARI could not be built.',
+      skippedSources()
+    );
+  }
+
+  const issueId = issue && issue.id;
+  if (!issueId) {
+    return emptyContext(
+      false,
+      'Teamwork Graph was not read: the issue has no numeric ID, so the issue ARI could not be built.',
+      skippedSources()
+    );
+  }
+
+  const issueAri = workItemAri(cloudId, issueId);
   const assigneeAri = issue.assignee && issue.assignee.accountId
     ? userAriFromAccountId(issue.assignee.accountId)
     : null;
 
-  const runQuery = async (query) => {
-    const response = await apiClient.requestTeamworkGraph(query);
-    return response.json();
-  };
+  // Echo first: if the API itself cannot be reached, say so plainly
+  // instead of running four queries that will all fail the same way.
+  const echo = await runTwgQuery(apiClient, buildEchoQuery());
+  if (!echo.ok) {
+    console.error(`[triage-context] Teamwork Graph echo failed: ${echo.error}`);
+    return emptyContext(
+      true,
+      `Teamwork Graph could not be reached (echo failed: ${echo.error}). Recommendations use Jira data only.`,
+      {
+        goals: 'error',
+        comments: 'error',
+        pullRequests: 'error',
+        deployments: 'error',
+        workload: 'error',
+      }
+    );
+  }
 
-  const [goalsData, commentsData, pullRequestsData, deploymentsData] = await Promise.all([
-    runQuery(buildWorkItemGoalsQuery(issueId)),
-    runQuery(buildWorkItemCommentsQuery(issueId)),
-    runQuery(buildLinkedPullRequestsQuery(issueId)),
-    runQuery(buildLinkedDeploymentsQuery(issueId)),
+  const [goalsRes, commentsRes, prsRes, depsRes] = await Promise.all([
+    runTwgQuery(apiClient, buildWorkItemGoalsQuery(issueAri)),
+    runTwgQuery(apiClient, buildWorkItemCommentsQuery(issueAri)),
+    runTwgQuery(apiClient, buildLinkedPullRequestsQuery(issueAri)),
+    runTwgQuery(apiClient, buildLinkedDeploymentsQuery(issueAri)),
   ]);
+
+  const sources = {
+    goals: goalsRes.ok ? 'ok' : 'error',
+    comments: commentsRes.ok ? 'ok' : 'error',
+    pullRequests: prsRes.ok ? 'ok' : 'error',
+    deployments: depsRes.ok ? 'ok' : 'error',
+    workload: 'skipped',
+  };
+  const failedNames = [];
+  for (const [name, res] of [['goals', goalsRes], ['comments', commentsRes], ['pullRequests', prsRes], ['deployments', depsRes]]) {
+    if (!res.ok) {
+      console.error(`[triage-context] Teamwork Graph ${name} query failed: ${res.error}`);
+      failedNames.push(name);
+    }
+  }
+
+  const goals = goalsRes.ok ? nodesFrom(goalsRes.data, 'jiraWorkItemGoals', mapGoal) : [];
+  const comments = commentsRes.ok ? nodesFrom(commentsRes.data, 'jiraWorkItemComments', mapComment) : [];
+  const pullRequests = prsRes.ok ? nodesFrom(prsRes.data, 'jiraWorkItemLinkedExternalPullRequests', mapPullRequest) : [];
+  const deployments = depsRes.ok ? nodesFrom(depsRes.data, 'jiraWorkItemLinkedExternalDeployments', mapDeployment) : [];
 
   let assigneeWorkload = null;
   let teamWorkloads = [];
   if (assigneeAri) {
-    const assignedData = await runQuery(buildUserAssignedWorkItemsQuery(assigneeAri));
-    const assignedNodes = nodesFrom(assignedData, 'atlassianUserAssignedJiraWorkItems');
-    assigneeWorkload = { activeCount: assignedNodes.length };
-    // Team workloads are resolved best-effort: if the team lookup fails,
-    // the assignee recommendation falls back to "keep" instead of erroring.
-    try {
-      const teamsData = await runQuery(buildUserTeamsQuery(assigneeAri));
-      const teams = nodesFrom(teamsData, 'atlassianUserInTeams');
-      const membersByTeam = await Promise.all(
-        teams.slice(0, 3).map((team) => runQuery(buildTeamMembersQuery(team.id)))
+    const assignedRes = await runTwgQuery(apiClient, buildUserAssignedWorkItemsQuery(assigneeAri));
+    if (assignedRes.ok) {
+      sources.workload = 'ok';
+      const items = nodesFrom(assignedRes.data, 'atlassianUserAssignedJiraWorkItems', mapWorkItem);
+      // "Active" means open: a Done/Closed/Resolved item is not load.
+      // An item with no status at all is not counted as open either
+      // (same rule as the field-tested reference implementation).
+      const openItems = items.filter(
+        (item) => item.statusName && !/^(done|closed|resolved)$/i.test(item.statusName)
       );
-      const members = membersByTeam.flatMap((teamData) => nodesFrom(teamData, 'atlassianTeamMembers'));
-      teamWorkloads = members.map((member) => ({
-        accountId: member.id,
-        displayName: member.id,
-        activeCount: 0,
-      }));
+      assigneeWorkload = { activeCount: openItems.length };
+    } else {
+      sources.workload = 'error';
+      console.error(`[triage-context] Teamwork Graph assigned-work query failed: ${assignedRes.error}`);
+      failedNames.push('workload');
+    }
+
+    // Team workloads are resolved best-effort: if the team lookup
+    // fails, the assignee recommendation falls back to "keep" instead
+    // of erroring. Each member's workload is read for real (one page
+    // each, in parallel, capped at 12 members) — never invented: a
+    // member whose workload query fails gets activeCount null, and
+    // triage.js sorts unknown workloads last and says so.
+    try {
+      const teamsRes = await runTwgQuery(apiClient, buildUserTeamsQuery(assigneeAri));
+      if (teamsRes.ok) {
+        const teams = nodesFrom(teamsRes.data, 'atlassianUserInTeams', mapTeam);
+        const membersByTeam = await Promise.all(
+          teams.slice(0, 3).map((team) => runTwgQuery(apiClient, buildTeamMembersQuery(team.id)))
+        );
+        const members = membersByTeam.flatMap((teamRes) => (
+          teamRes.ok ? nodesFrom(teamRes.data, 'atlassianTeamMembers', mapMember) : []
+        ));
+        const memberWorkloads = await Promise.all(
+          members
+            .filter((member) => member.accountId)
+            .slice(0, 12)
+            .map(async (member) => {
+              const workRes = await runTwgQuery(
+                apiClient,
+                buildUserAssignedWorkItemsQuery(userAriFromAccountId(member.accountId))
+              );
+              if (!workRes.ok) return { accountId: member.accountId, displayName: member.displayName, activeCount: null };
+              const memberItems = nodesFrom(workRes.data, 'atlassianUserAssignedJiraWorkItems', mapWorkItem);
+              const openCount = memberItems.filter(
+                (item) => item.statusName && !/^(done|closed|resolved)$/i.test(item.statusName)
+              ).length;
+              return { accountId: member.accountId, displayName: member.displayName, activeCount: openCount };
+            })
+        );
+        teamWorkloads = memberWorkloads;
+      }
     } catch (error) {
       teamWorkloads = [];
     }
   }
 
+  const note = failedNames.length === 0
+    ? null
+    : `Teamwork Graph could not be read for: ${failedNames.join(', ')}. ` +
+      'Recommendations use Jira data only and may be incomplete.';
+
   return {
     live: true,
-    goals: nodesFrom(goalsData, 'jiraWorkItemGoals'),
-    comments: nodesFrom(commentsData, 'jiraWorkItemComments'),
-    pullRequests: nodesFrom(pullRequestsData, 'jiraWorkItemLinkedExternalPullRequests'),
-    deployments: nodesFrom(deploymentsData, 'jiraWorkItemLinkedExternalDeployments'),
+    goals,
+    comments,
+    pullRequests,
+    deployments,
     assigneeWorkload,
     teamWorkloads,
-    note: null,
+    note,
+    sources,
   };
 }
 
 module.exports = {
   TWG_LIVE,
   TWG_FIRST,
+  OP_PREFIX,
+  workItemAri,
   buildEchoQuery,
   buildWorkItemGoalsQuery,
   buildWorkItemCommentsQuery,

@@ -15,10 +15,15 @@
  *
  * Phase 2, step 1 (9 Dec 2026): the live Jira read IS wired.
  * JIRA_LIVE is true, so runTriage reads the real issue through
- * requestJira and triages it. The live Teamwork Graph read is still
- * NOT wired: TWG_LIVE (in twg.js) is false, so fetchTriageContext
- * returns the empty stub context and the panel shows no goals,
- * comments, pull requests or deployments until that step lands.
+ * requestJira and triages it.
+ * Phase 2, step 2 (9 Dec 2026): the live Teamwork Graph read IS
+ * wired. TWG_LIVE (in twg.js) is true, so fetchTriageContext reads
+ * goals, comments, pull requests, deployments and workloads from the
+ * graph. The issue ARI it needs is built from the request context's
+ * cloudId (req.context.cloudId for the panel,
+ * payload.context.cloudId for Rovo/MCP actions) plus the numeric
+ * issue id from the Jira read — never hardcoded, so the app works on
+ * any site it is installed on.
  */
 
 import api, { route } from '@forge/api';
@@ -104,18 +109,24 @@ async function fetchIssueLive(apiClient, issueId) {
  *
  * @param {object} input - { issueId, issue }. `issue` is an inline issue
  *   in the triage.js shape. When it is present, triage runs on it
- *   directly (this is how the sample preview and the local tests work).
- *   When only `issueId` is present, the live Jira read is attempted.
+ *   directly (this is how the local tests work, and how the Rovo/MCP
+ *   inline-issue path works). When only `issueId` is present, the live
+ *   Jira read is attempted.
+ * @param {string} [cloudId] - the site id from the request context
+ *   (req.context.cloudId for the panel, payload.context.cloudId for
+ *   Rovo/MCP actions). The Teamwork Graph read needs it to build the
+ *   issue ARI; without it the graph read degrades to a noted stub
+ *   while the Jira triage still runs.
  * @returns {Promise<object>} { ok, live, issue, context, triage } on
  *   success, or { ok: false, error, message } when the live read is
  *   not wired yet.
  */
-async function runTriage(input) {
+async function runTriage(input, cloudId) {
   const inlineIssue = (input && input.issue) || null;
   const issueId = (input && input.issueId) || (inlineIssue && inlineIssue.key) || null;
 
   if (inlineIssue) {
-    const context = await fetchTriageContext(null, inlineIssue);
+    const context = await fetchTriageContext(api.asUser(), inlineIssue, cloudId);
     const triage = triageIssue(inlineIssue, context);
     return { ok: true, live: false, issue: inlineIssue, context, triage };
   }
@@ -133,7 +144,7 @@ async function runTriage(input) {
   // ---- Live path (phase 2, step 1 — JIRA_LIVE is true) ----
   const jiraIssue = await fetchIssueLive(api.asUser(), issueId);
   const issue = toIssueShape(jiraIssue);
-  const context = await fetchTriageContext(api.asUser(), issue);
+  const context = await fetchTriageContext(api.asUser(), issue, cloudId);
   const triage = triageIssue(issue, context);
   return { ok: true, live: true, issue, context, triage };
 }
@@ -142,7 +153,11 @@ const resolver = new Resolver();
 
 resolver.define('getTriageContext', async (req) => {
   const payload = (req && req.payload) || req || {};
-  return runTriage(payload);
+  // The resolver request context carries the site id (Context type in
+  // the Forge resolver reference: cloudId is "the ID of the
+  // application on which the extension is working").
+  const cloudId = (req && req.context && req.context.cloudId) || null;
+  return runTriage(payload, cloudId);
 });
 
 export const handler = resolver.getDefinitions();
@@ -153,7 +168,12 @@ export const handler = resolver.getDefinitions();
  */
 export async function getTriageContext(payload) {
   const input = (payload && payload.payload) || payload || {};
-  return runTriage(input);
+  // Rovo action payloads carry the site id at payload.context.cloudId.
+  const cloudId =
+    (input && input.context && input.context.cloudId) ||
+    (payload && payload.context && payload.context.cloudId) ||
+    null;
+  return runTriage(input, cloudId);
 }
 
 /**

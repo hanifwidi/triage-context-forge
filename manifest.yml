@@ -89,12 +89,29 @@ permissions:
     - read:graph:issue:jira
     - read:graph:user:atlassian
     - read:graph:team:atlassian
-    # The scope names below for goals and comments are NOT verified yet.
-    # Do not guess them. Take the correct names from the official Scopes
-    # reference when the live Teamwork Graph spike runs (phase 2), then
-    # uncomment the correct lines and ask an org admin to grant them.
-    # - read:graph:goal:atlassian        (NAME NOT VERIFIED)
-    # - read:graph:comment:jira          (NAME NOT VERIFIED)
+    # Teamwork Graph scopes, confirmed from the official Scopes
+    # reference (9 Dec 2026, phase 2 step 2) — one scope per object
+    # type the curated queries return or start from:
+    #   goals (AtlassianGoal) + goal updates (AtlassianGoalUpdate)
+    #   comments (JiraWorkItemComment) — the correct name is
+    #   read:graph:issue-comment:jira, NOT read:graph:comment:jira
+    #   pull requests (ExternalPullRequest), deployments
+    #   (ExternalDeployment), work-item status (JiraWorkItemStatus,
+    #   selected on assigned work items so the workload counts OPEN
+    #   items only), Atlassian projects (AtlassianProject, returned by
+    #   atlassianUserGoalsAndProjects alongside goals).
+    # Used by the live panel path: goal, issue-comment, pull-request,
+    # deployment, issue-status. Reserved for the actions:
+    # goal-update (get-goal-progress), project (user goals/projects).
+    # NOTE: changing scopes is a new major app version — the site
+    # admin must consent to the upgrade before queries return data.
+    - read:graph:goal:atlassian
+    - read:graph:issue-comment:jira
+    - read:graph:pull-request:external
+    - read:graph:deployment:external
+    - read:graph:issue-status:jira
+    - read:graph:goal-update:atlassian
+    - read:graph:project:atlassian
 app:
   runtime:
     name: nodejs24.x

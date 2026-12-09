@@ -76,8 +76,25 @@ function leastLoadedMember(teamWorkloads, excludeAccountId) {
     (member) => member && member.accountId && member.accountId !== excludeAccountId
   );
   if (candidates.length === 0) return null;
-  candidates.sort((a, b) => (a.activeCount || 0) - (b.activeCount || 0));
+  // Known workloads first (ascending), unknown (null) last: an
+  // unknown workload must never win by sorting as 0.
+  candidates.sort((a, b) => {
+    if ((a.activeCount === null) !== (b.activeCount === null)) {
+      return a.activeCount === null ? 1 : -1;
+    }
+    return (a.activeCount || 0) - (b.activeCount || 0);
+  });
   return candidates[0];
+}
+
+// Human-readable workload for a team member. A null count means the
+// workload could not be read — say so instead of claiming 0 items.
+function workloadText(member) {
+  if (!member) return 'workload unknown';
+  if (member.activeCount === null || member.activeCount === undefined) {
+    return 'workload unknown';
+  }
+  return `${member.activeCount} active work items`;
 }
 
 /**
@@ -104,6 +121,14 @@ function triageIssue(issue, context, nowMs) {
   const deployments = ctx.deployments || [];
   const teamWorkloads = ctx.teamWorkloads || [];
   const assigneeWorkload = ctx.assigneeWorkload || null;
+  // Per-source read status from twg.js (only present on a LIVE graph
+  // read). A source that ERRORED must not be treated as "no data":
+  // its signals are suppressed below, so a failed read never
+  // masquerades as an absent goal, an absent pull request, or a quiet
+  // issue. When `sources` is absent (stub context, tests, sample
+  // data), everything behaves as before.
+  const sources = ctx.sources || {};
+  const graphFailed = (name) => ctx.live === true && sources[name] === 'error';
 
   const currentPriority = normalisePriority(issue && issue.priority);
   const status = (issue && issue.status) || 'To Do';
@@ -112,8 +137,9 @@ function triageIssue(issue, context, nowMs) {
   const nextSteps = [];
   let score = 0;
 
-  // Signal: no linked goal.
-  if (goals.length === 0) {
+  // Signal: no linked goal. Suppressed when the goals query itself
+  // failed — an unreadable goal list is not proof there is no goal.
+  if (goals.length === 0 && !graphFailed('goals')) {
     signals.push({
       id: 'no-goal-link',
       label: 'No linked goal',
@@ -128,8 +154,14 @@ function triageIssue(issue, context, nowMs) {
   }
 
   // Signal: stale (no activity for more than 7 days, not Done).
+  // Comment dates count only when the comments were actually read;
+  // a failed comments read must not make a commented-on issue look
+  // stale (nor a stale issue look fresh — the issue dates still count).
+  const commentDates = graphFailed('comments')
+    ? []
+    : comments.map((comment) => comment && comment.created);
   const latestActivity = [issue && issue.updated, issue && issue.created]
-    .concat(comments.map((comment) => comment && comment.created))
+    .concat(commentDates)
     .filter(Boolean)
     .map((dateString) => Date.parse(dateString))
     .filter((ms) => !Number.isNaN(ms));
@@ -150,10 +182,12 @@ function triageIssue(issue, context, nowMs) {
   }
 
   // Signal: open pull requests with no linked deployment.
+  // Suppressed when either the pull-request or the deployment query
+  // failed — an unreadable list is not proof there is no PR/deploy.
   const openPullRequests = pullRequests.filter(
     (pr) => pr && /open/i.test(pr.state || 'open')
   );
-  if (openPullRequests.length > 0 && deployments.length === 0) {
+  if (openPullRequests.length > 0 && deployments.length === 0 && !graphFailed('pullRequests') && !graphFailed('deployments')) {
     signals.push({
       id: 'awaiting-deploy',
       label: 'Awaiting deploy',
@@ -234,7 +268,7 @@ function triageIssue(issue, context, nowMs) {
           action: 'assign',
           accountId: suggestion.accountId,
           displayName: suggestion.displayName,
-          reason: `${suggestion.displayName} has the lowest workload on the team (${suggestion.activeCount || 0} active work items).`,
+          reason: `${suggestion.displayName} has the lowest workload on the team (${workloadText(suggestion)}).`,
         }
       : {
           action: 'ask-lead',
@@ -255,7 +289,7 @@ function triageIssue(issue, context, nowMs) {
           action: 'reassign',
           accountId: suggestion.accountId,
           displayName: suggestion.displayName,
-          reason: `${assignee.displayName || assignee.accountId} has ${assigneeActive} active work items (over the limit of ${OVERLOAD_THRESHOLD}); ${suggestion.displayName} has the lowest workload on the team (${suggestion.activeCount || 0} active work items).`,
+          reason: `${assignee.displayName || assignee.accountId} has ${assigneeActive} active work items (over the limit of ${OVERLOAD_THRESHOLD}); ${suggestion.displayName} has the lowest workload on the team (${workloadText(suggestion)}).`,
         }
       : {
           action: 'keep',

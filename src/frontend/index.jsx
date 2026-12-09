@@ -57,8 +57,12 @@
  * loads the real issue through the resolver and shows the triage for
  * it. The sample preview is gone — the panel no longer offers
  * "Preview with sample issue" and no longer labels anything "Sample
- * data". The Teamwork Graph context is still stubbed (empty) until
- * its live read is wired in a later step.
+ * data".
+ * The live Teamwork Graph read is wired too (phase 2, step 2, 9 Dec
+ * 2026): goals show their name, comments show author + text, and a
+ * failed graph read is shown plainly (the context `note` plus
+ * per-section "could not be read" lines) instead of silently
+ * rendering empty lists.
  * TODO(PHASE 2): the sample issue file (src/sample-issue.js) is kept
  * only for the local tests, the iframe test harness, and the
  * Rovo/MCP inline-issue path. Delete it if nothing uses it anymore.
@@ -104,6 +108,13 @@ const App = () => {
   const [loading, setLoading] = useState(true);
   const [result, setResult] = useState(null);
 
+  // Comment text can be long; the panel is narrow, so show the first
+  // 140 characters. The full text is one click away in Jira.
+  const truncate = (text, maxLength) => {
+    if (!text) return '';
+    return text.length > maxLength ? `${text.slice(0, maxLength)}…` : text;
+  };
+
   const load = useCallback(async (payload) => {
     setLoading(true);
     try {
@@ -144,6 +155,7 @@ const App = () => {
 
   const triage = result && result.ok ? result.triage : null;
   const triageContext = result && result.ok ? result.context : null;
+  const sources = (triageContext && triageContext.sources) || {};
 
   return (
     <Fragment>
@@ -159,6 +171,12 @@ const App = () => {
 
       {!loading && triage && (
         <Fragment>
+          {/* A failed Teamwork Graph read is shown plainly here, so an
+              empty goals/comments list below is never mistaken for
+              "there is nothing". Null when the graph read worked. */}
+          {triageContext && triageContext.note && (
+            <Text>{triageContext.note}</Text>
+          )}
           <Fragment>
             <Heading size="small">Recommendation</Heading>
             <Text>
@@ -204,24 +222,31 @@ const App = () => {
 
           <Fragment>
             <Heading size="small">Linked goals</Heading>
-            {triageContext && triageContext.goals.length === 0 ? (
+            {sources.goals === 'error' ? (
+              <Text>Goals could not be read from Teamwork Graph.</Text>
+            ) : triageContext && triageContext.goals.length === 0 ? (
               <Text>No goals linked to this issue.</Text>
             ) : (
               triageContext &&
               triageContext.goals.map((goal, index) => (
-                <Text key={`goal-${index}`}>• {goal.id}</Text>
+                <Text key={`goal-${index}`}>• {goal.name || goal.id}</Text>
               ))
             )}
           </Fragment>
 
           <Fragment>
             <Heading size="small">Recent decisions</Heading>
-            {triageContext && triageContext.comments.length === 0 ? (
+            {sources.comments === 'error' ? (
+              <Text>Comments could not be read from Teamwork Graph.</Text>
+            ) : triageContext && triageContext.comments.length === 0 ? (
               <Text>No recent comments found for this issue.</Text>
             ) : (
               triageContext &&
               triageContext.comments.map((comment, index) => (
-                <Text key={`comment-${index}`}>• {comment.id}</Text>
+                <Text key={`comment-${index}`}>
+                  • {comment.authorName ? `${comment.authorName}: ` : ''}
+                  {comment.content ? truncate(comment.content, 140) : '(empty comment)'}
+                </Text>
               ))
             )}
           </Fragment>
