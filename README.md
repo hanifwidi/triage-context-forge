@@ -126,16 +126,18 @@ Then, for the judge installation link (phase 2, day 8 of the plan):
 deploy to production, open the Developer Console, Distribution,
 choose Sharing (not "Sharing within organization"), and copy the link.
 
-> Note: `buffer` is a real dependency, not dead weight. `@forge/ui`
-> pulls in `sha.js` → `safe-buffer`, which does `require('buffer')`.
-> Webpack 5 (used by the Forge CLI bundler) no longer polyfills Node
-> core modules, so `forge deploy` fails at bundling without it
-> ("Can't resolve 'buffer' in '.../node_modules/safe-buffer'").
-> The CLI's bundler config has no `resolve.fallback` hook and no
-> custom-webpack-config support, so installing the `buffer` package
-> is the fix. Verified 9 Dec 2026 with the CLI's own bundler code:
-> bundling fails without `buffer`, passes with `buffer@6.0.3`.
-> Do not remove it.
+> Note: `buffer` was a real dependency while the panel used UI Kit 1
+> (@forge/ui), which pulls in `sha.js` → `safe-buffer`, doing
+> `require('buffer')` — and Webpack 5 (used by the Forge CLI bundler)
+> no longer polyfills Node core modules, so `forge deploy` failed at
+> bundling without it. The 9 Dec 2026 UI Kit 2 migration removed
+> `@forge/ui` (the manifest declares a UI Kit 2 panel: `resource:
+> main` + `render: native`), and nothing else requires `buffer`, so
+> the `buffer` dependency was removed with it. If a future dependency
+> reintroduces a `require('buffer')` and bundling fails with "Can't
+> resolve 'buffer' in '.../node_modules/safe-buffer'", reinstall
+> `buffer@6.0.3` — the CLI bundler has no `resolve.fallback` hook and
+> no custom-webpack-config support.
 
 ## Phase 2 TODO
 
@@ -152,10 +154,12 @@ choose Sharing (not "Sharing within organization"), and copy the link.
   `manifest.yml`, and ask an org admin to grant them. Only
   `read:jira-work`, `read:graph:issue:jira`, `read:graph:user:atlassian`
   and `read:graph:team:atlassian` are verified so far.
-- Confirm whether the current `jira-issue-panel-ui-kit` template uses
-  `@forge/ui` (this app) or the newer `@forge/react`, and align the
-  frontend package before the first deploy if needed. The manifest
-  (`render: native`) is the same either way.
+- UI Kit 2 confirmed 9 Dec 2026: the manifest (`resource: main` +
+  `render: native`) declares a UI Kit 2 panel, so the frontend uses
+  `@forge/react` (12.6.1) with `ForgeReconciler.render(<App />)`
+  self-bootstrapping in the iframe. The earlier UI Kit 1
+  (`@forge/ui`, exported `run`) build never rendered live — see
+  src/frontend/index.jsx header comment for the root cause.
 - Remove the sample preview from the panel once the live read works.
 - Judge-style install test on a clean site, demo video, Devpost
   submission materials (all English).

@@ -17,8 +17,8 @@
   },
   "settings": {
     "react": {
-      "pragma": "ForgeUI",
-      "version": "16.14.0"
+      "pragma": "React",
+      "version": "18.2.0"
     }
   },
   "rules": {}

@@ -1,31 +1,57 @@
 /**
- * Triage Context issue panel (UI Kit, rendered natively in Jira).
+ * Triage Context issue panel (UI Kit 2, @forge/react).
  *
  * The panel shows, for the open issue:
  *   - the triage recommendation (priority, assignee, next steps), each
  *     with its reason, from the deterministic rules in triage.js;
  *   - the risk signals behind the recommendation;
- *   - linked goals, assignee workload and recent decisions from the
- *     Teamwork Graph context (empty in phase 1, live in phase 2).
+ *   - linked goals and recent comments from the Teamwork Graph
+ *     context (empty in phase 1, live in phase 2).
  *
  * The panel works fully WITHOUT Rovo: the recommendation is computed by
  * the resolver, not by an LLM. Rovo Chat is mentioned only as a hint;
  * there is no supported bridge call to open Rovo Chat from a panel, so
  * no button pretends to do that.
  *
- * The default import MUST be named `React`: the Forge bundler compiles
- * JSX with the pragma `React.createElement`, and @forge/ui's default
- * export is `{ createElement }`. Naming it anything else (e.g. ForgeUI)
- * leaves `React` undefined and the panel never renders.
+ * ROOT CAUSE OF THE v2.0.0 / v2.1.0 LIVE FAILURE (9 Dec 2026): the
+ * manifest declares a UI KIT 2 panel (jira:issuePanel with
+ * `resource: main` + `render: native` — both fields mean "modern
+ * versions of UI Kit" per the official manifest reference), but this
+ * file was written against UI KIT 1 (@forge/ui). UI Kit 1's contract
+ * is a `function` module whose exported `run` is executed by the Forge
+ * platform; UI Kit 2's contract is the opposite: the frontend bundle
+ * runs in a browser iframe and must SELF-BOOTSTRAP by calling
+ * ForgeReconciler.render(<App />). The UI Kit 1 bundle only exported
+ * `run` and never called it, so the iframe was inert: the panel
+ * skeleton never resolved, the resolver was never invoked, and
+ * `forge logs` stayed empty (totalLogs 0). The v2.1.0 fix only
+ * repaired three UI Kit 1 bugs inside that dead bundle (React pragma
+ * import, lazy bridge import, useEffect promise return, Section ->
+ * Fragment) and its smoke test used the WORKER bundle config, which
+ * does not match the iframe bundle the browser actually loads — so it
+ * could not catch this.
  *
- * There is NO `Section` component in @forge/ui 1.11.4 (only
- * `SectionMessage`, which is a styled message, not a container). Do NOT
- * re-add a `Section` import: it resolves to `undefined`, so every
- * `<Section>` becomes an element with `type: undefined` and the
- * reconciler throws "Unexpected child type: object" the first time the
- * panel renders triage content. Grouping uses `Fragment` instead.
- * (The newer UI Kit, @forge/react, does have a `Section` component —
- * that is a migration, not a one-line import fix.)
+ * This file is the UI Kit 2 rewrite: ForgeReconciler.render(<App />)
+ * self-bootstraps in the iframe, hooks come from `react`, components
+ * and useProductContext come from `@forge/react`, and `invoke` is a
+ * static import from `@forge/bridge` (canonical for UI Kit 2; the lazy
+ * dynamic import used in v2.1.0 split @forge/bridge into a separate
+ * async chunk). Verified with a faithful jsdom test of the real iframe
+ * bundle (goal workspace hidden_files/iframe-test-v2.mjs): bundle
+ * loads, app mounts, getContext + invoke fire, and the final ForgeDoc
+ * sent over the bridge contains the triage content.
+ *
+ * CONTEXT NOTE: in UI Kit 2, useProductContext() returns undefined on
+ * the first render and populates asynchronously via view.getContext().
+ * The load effect therefore depends on the context, not on mount. The
+ * issue identity lives at context.extension.issue.key / .id (the
+ * documented extension data for UI Kit 2 issue panels); the older
+ * platformContext shape is kept as a fallback.
+ *
+ * COMPONENT NOTE: @forge/react has no Table / Row / Cell components
+ * (and no Section or Fragment — Fragment comes from `react`). The risk
+ * signals are rendered as a list of Text lines instead of a table;
+ * the content (label + detail) is unchanged.
  *
  * Phase 1: the live Jira read is not wired yet, so the panel first
  * reports that and offers a clearly labelled sample preview. The sample
@@ -33,33 +59,35 @@
  * TODO(PHASE 2): remove the sample preview once the live read works.
  */
 
-import React, {
-  render,
-  Fragment,
-  Text,
+import React, { useCallback, useEffect, useState, Fragment } from 'react';
+import ForgeReconciler, {
   Button,
   Heading,
-  Table,
-  Row,
-  Cell,
-  useState,
-  useEffect,
+  Text,
   useProductContext,
-} from '@forge/ui';
+} from '@forge/react';
+import { invoke } from '@forge/bridge';
 import sampleIssue from '../sample-issue';
 
 const { SAMPLE_ISSUE } = sampleIssue;
 
 /**
- * Read the open issue id from the panel context. Verified shape from the
- * installed @forge/ui 1.11.4 types: the issue lives in
- * `context.platformContext` as a JiraContext, with `issueKey` (string)
- * and `issueId` (number). The key is preferred because the Jira REST API
- * accepts it directly. A fallback for `extensionContext.issueId` is kept
- * so an unexpected shape degrades to a clear error instead of a crash.
+ * Read the open issue id from the panel context. Primary path is the
+ * UI Kit 2 extension data (context.extension.issue.key / .id). The
+ * older platformContext shape (JiraContext with issueKey / issueId)
+ * and extensionContext.issueId are kept as fallbacks so an unexpected
+ * shape degrades to a clear error instead of a crash. The key is
+ * preferred because the Jira REST API accepts it directly.
  */
 function issueIdFromContext(context) {
   if (!context) return null;
+  const extension = context.extension;
+  if (extension && extension.issue && extension.issue.key) {
+    return extension.issue.key;
+  }
+  if (extension && extension.issue && extension.issue.id) {
+    return String(extension.issue.id);
+  }
   const platform = context.platformContext;
   if (platform && platform.issueKey) return platform.issueKey;
   if (platform && platform.issueId) return String(platform.issueId);
@@ -76,18 +104,9 @@ const App = () => {
   const [result, setResult] = useState(null);
   const [isSample, setIsSample] = useState(false);
 
-  const load = async (payload, sample) => {
+  const load = useCallback(async (payload, sample) => {
     setLoading(true);
     try {
-      // @forge/bridge is imported lazily on purpose: its invoke module
-      // calls getCallBridge() at import time and throws
-      // ("Unable to establish a connection with the Custom UI bridge")
-      // if the bridge has not been injected yet. A top-level static
-      // import therefore kills the whole panel before it can render
-      // (Jira shows only skeleton bars and the resolver is never called).
-      // Importing it here, after the worker is running, defers that
-      // check to call time.
-      const { invoke } = await import('@forge/bridge');
       const response = await invoke('getTriageContext', payload);
       setResult(response);
       setIsSample(Boolean(sample));
@@ -98,23 +117,22 @@ const App = () => {
         message: 'Could not load the triage context. Please try again.',
       });
       setIsSample(false);
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
-  };
+  }, []);
 
   useEffect(() => {
+    // useProductContext() is async: it is undefined on first render
+    // and populates once view.getContext() resolves. Wait for the
+    // context, then load once. (In real React 18, useEffect must not
+    // return a promise, so load() is called without returning it —
+    // the opposite of the UI Kit 1 pattern this file used before.)
+    if (!context) {
+      return;
+    }
     if (issueId) {
-      // Return load()'s promise on purpose: the UI Kit runtime awaits
-      // the effect callback (see @forge/ui backend-runtime, changeEffect
-      // case), which keeps the side-effects queue enabled for the whole
-      // async load. Without the return, load() runs fire-and-forget:
-      // the synchronous setLoading(true) at its start enqueues an
-      // action effect whose resolution DISABLES the queue, and the later
-      // async setResult()/setLoading(false) then throw
-      // "dispatch must be called inside of an event handler...".
-      // (The Button onClick below already returns load()'s promise for
-      // the same reason.)
-      return load({ issueId }, false);
+      load({ issueId }, false);
     } else {
       setLoading(false);
       setResult({
@@ -124,7 +142,7 @@ const App = () => {
           'Could not determine the open issue. Open this panel from a Jira issue.',
       });
     }
-  }, []);
+  }, [context, issueId, load]);
 
   const triage = result && result.ok ? result.triage : null;
   const triageContext = result && result.ok ? result.context : null;
@@ -147,9 +165,10 @@ const App = () => {
                 with sample data in the meantime.
               </Text>
               <Button
-                text="Preview with sample issue"
                 onClick={async () => load({ issue: SAMPLE_ISSUE }, true)}
-              />
+              >
+                Preview with sample issue
+              </Button>
             </Fragment>
           )}
         </Fragment>
@@ -201,26 +220,11 @@ const App = () => {
             {triage.signals.length === 0 ? (
               <Text>No risk signals found for this issue.</Text>
             ) : (
-              <Table>
-                <Row>
-                  <Cell>
-                    <Text>Signal</Text>
-                  </Cell>
-                  <Cell>
-                    <Text>Detail</Text>
-                  </Cell>
-                </Row>
-                {triage.signals.map((signal) => (
-                  <Row key={signal.id}>
-                    <Cell>
-                      <Text>{signal.label}</Text>
-                    </Cell>
-                    <Cell>
-                      <Text>{signal.detail}</Text>
-                    </Cell>
-                  </Row>
-                ))}
-              </Table>
+              triage.signals.map((signal) => (
+                <Text key={signal.id}>
+                  • {signal.label} — {signal.detail}
+                </Text>
+              ))
             )}
           </Fragment>
 
@@ -260,8 +264,7 @@ const App = () => {
   );
 };
 
-export const run = render(
-  <Fragment>
-    <App />
-  </Fragment>
-);
+// UI Kit 2 bootstrap: the iframe bundle self-mounts. There is no
+// exported `run` (that was the UI Kit 1 contract and the cause of the
+// live failure).
+ForgeReconciler.render(<App />);
