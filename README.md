@@ -102,7 +102,8 @@ npm run lint                      # eslint, clean
 id. `forge create` cannot run here either: non-interactive mode needs a
 developer-space-id that only a logged-in CLI can list. The app was
 therefore hand-scaffolded from the research plan; `forge register` on
-the deploy machine assigns the app id (see below).
+the deploy machine assigned the app id on 9 Dec 2026
+(`ari:cloud:ecosystem::app/7ed3d17a-6846-47de-80e4-720234866eab`).
 
 ## Deploy from your computer
 
@@ -124,6 +125,17 @@ forge tunnel                      # local dev with hot reload + logs
 Then, for the judge installation link (phase 2, day 8 of the plan):
 deploy to production, open the Developer Console, Distribution,
 choose Sharing (not "Sharing within organization"), and copy the link.
+
+> Note: `buffer` is a real dependency, not dead weight. `@forge/ui`
+> pulls in `sha.js` → `safe-buffer`, which does `require('buffer')`.
+> Webpack 5 (used by the Forge CLI bundler) no longer polyfills Node
+> core modules, so `forge deploy` fails at bundling without it
+> ("Can't resolve 'buffer' in '.../node_modules/safe-buffer'").
+> The CLI's bundler config has no `resolve.fallback` hook and no
+> custom-webpack-config support, so installing the `buffer` package
+> is the fix. Verified 9 Dec 2026 with the CLI's own bundler code:
+> bundling fails without `buffer`, passes with `buffer@6.0.3`.
+> Do not remove it.
 
 ## Phase 2 TODO
 

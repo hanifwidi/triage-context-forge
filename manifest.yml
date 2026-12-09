@@ -98,10 +98,11 @@ permissions:
 app:
   runtime:
     name: nodejs24.x
-  # app.id is intentionally absent in phase 1. It is assigned by Atlassian
-  # when the app is registered on the deploy machine with `forge register`
-  # (or created with `forge create`). Do not invent an id here.
   rovo:
     tag: triage
     description: Triage Jira issues with Teamwork Graph context
     keywords: ["triage", "jira", "teamwork-graph"]
+  # app.id assigned by `forge register` on the deploy machine, 9 Dec 2026
+  # (Developer Space "kuilxhaia", app name "triage-context-forge").
+  # This is the real id — do not change it, or the install link breaks.
+  id: ari:cloud:ecosystem::app/7ed3d17a-6846-47de-80e4-720234866eab
