@@ -1,0 +1,107 @@
+modules:
+  jira:issuePanel:
+    - key: triage-context-panel
+      resource: main
+      resolver:
+        function: resolver
+      render: native
+      title: Triage Context
+      icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+  rovo:agent:
+    - key: triage-agent
+      name: Triage Context Agent
+      description: Triage Jira issues using Teamwork Graph context — goals, people, decisions and linked work.
+      prompt: prompts/prompt.md
+      conversationStarters:
+        - Triage this issue
+        - Who is overloaded on this team?
+      actions:
+        - get-triage-context
+        - get-assignee-workload
+        - get-goal-progress
+      skills:
+        - triage-context-skill
+  rovo:skill:
+    - key: triage-context-skill
+      source:
+        dir: skills/triage-context
+      dependencies:
+        tools:
+          - get-triage-context
+          - get-assignee-workload
+  rovo:mcp:
+    - key: triage-mcp
+      name: Triage Context MCP
+      tools:
+        - get-triage-context
+        - get-assignee-workload
+        - get-goal-progress
+  action:
+    - key: get-triage-context
+      function: getTriageContext
+      actionVerb: GET
+      description: >
+        Read the current Jira issue's linked goals, recent comments,
+        linked pull requests and deployments from the Teamwork Graph.
+      inputs:
+        issueId:
+          title: Issue ID
+          type: string
+          required: true
+          description: The ID of the Jira issue to triage
+    - key: get-assignee-workload
+      function: getAssigneeWorkload
+      actionVerb: GET
+      description: >
+        List a user's active assigned Jira work items to judge workload.
+      inputs:
+        userId:
+          title: User ARI
+          type: string
+          required: true
+          description: The ARI of the Atlassian user, e.g. ari:cloud:identity::user/...
+    - key: get-goal-progress
+      function: getGoalProgress
+      actionVerb: GET
+      description: >
+        Fetch the latest updates for a goal linked to a Jira work item.
+      inputs:
+        goalId:
+          title: Goal ID
+          type: string
+          required: true
+          description: The ARI of the goal
+  function:
+    - key: resolver
+      handler: index.handler
+    - key: getTriageContext
+      handler: index.getTriageContext
+    - key: getAssigneeWorkload
+      handler: index.getAssigneeWorkload
+    - key: getGoalProgress
+      handler: index.getGoalProgress
+resources:
+  - key: main
+    path: src/frontend/index.jsx
+permissions:
+  scopes:
+    - read:jira-work
+    - read:graph:issue:jira
+    - read:graph:user:atlassian
+    - read:graph:team:atlassian
+    # The scope names below for goals and comments are NOT verified yet.
+    # Do not guess them. Take the correct names from the official Scopes
+    # reference when the live Teamwork Graph spike runs (phase 2), then
+    # uncomment the correct lines and ask an org admin to grant them.
+    # - read:graph:goal:atlassian        (NAME NOT VERIFIED)
+    # - read:graph:comment:jira          (NAME NOT VERIFIED)
+app:
+  runtime:
+    name: nodejs24.x
+  # app.id is intentionally absent in phase 1. It is assigned by Atlassian
+  # when the app is registered on the deploy machine with `forge register`
+  # (or created with `forge create`). Do not invent an id here.
+  rovo:
+    tag: triage
+    description: Triage Jira issues with Teamwork Graph context
+    keywords: ["triage", "jira", "teamwork-graph"]

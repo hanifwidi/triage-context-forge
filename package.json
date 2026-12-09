@@ -1,0 +1,22 @@
+{
+  "dependencies": {
+    "@forge/api": "^8.6.0",
+    "@forge/bridge": "^7.5.0",
+    "@forge/resolver": "^2.0.2",
+    "@forge/ui": "^1.11.4",
+    "react": "^16.14.0"
+  },
+  "description": "Triage Jira issues using Teamwork Graph context — a Forge app for Codegeist 2026 (Apps for Software Teams).",
+  "devDependencies": {
+    "@babel/parser": "^7.24.0",
+    "eslint": "^8.57.0",
+    "eslint-plugin-react": "^7.37.5"
+  },
+  "main": "src/index.js",
+  "name": "triage-context",
+  "scripts": {
+    "lint": "eslint src --ext .js,.jsx --quiet",
+    "test": "node test/triage.test.js"
+  },
+  "version": "1.0.0"
+}
