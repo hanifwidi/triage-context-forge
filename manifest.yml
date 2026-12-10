@@ -14,7 +14,7 @@ modules:
       prompt: prompts/prompt.md
       conversationStarters:
         - Triage this issue
-        - Who is overloaded on this team?
+        - Check assignee capacity and linked goals for this issue
       actions:
         - get-triage-context
         - get-assignee-workload
@@ -29,6 +29,7 @@ modules:
         tools:
           - get-triage-context
           - get-assignee-workload
+          - get-goal-progress
   rovo:mcp:
     - key: triage-mcp
       name: Triage Context MCP

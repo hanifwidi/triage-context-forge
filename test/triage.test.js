@@ -8,7 +8,7 @@
  */
 
 const assert = require('assert');
-const { triageIssue } = require('../src/triage');
+const { triageIssue, adfToText } = require('../src/triage');
 const twg = require('../src/twg');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -391,10 +391,10 @@ asyncTest('twg live path maps real graph shapes', async () => {
   assert.deepStrictEqual(context.deployments, []);
   // Assignee workload counts OPEN items only: 2 of 3 (one is Done).
   assert.strictEqual(context.assigneeWorkload.activeCount, 2);
-  assert.deepStrictEqual(context.teamWorkloads, [
-    { accountId: 'u1', displayName: 'Uma', activeCount: 1 },
-    { accountId: 'u2', displayName: 'Vic', activeCount: 3 },
-  ]);
+  // Tier B short-circuit: the assignee has 2 items (within the limit
+  // of 5), so the team lookup is skipped and teamWorkloads stays empty.
+  // (Before Tier B this returned Uma/Vic with real counts.)
+  assert.deepStrictEqual(context.teamWorkloads, []);
   // Triage on the live context: goal linked, recent activity, one
   // OPEN PR with no deployment -> awaiting-deploy only; High stands.
   const result = triageIssue(issue, context, NOW);
@@ -585,6 +585,342 @@ test('twg latestGoalUpdate picks the most recent dated update', () => {
   assert.strictEqual(twg.latestGoalUpdate([c, b]).id, 'b');
   assert.strictEqual(twg.latestGoalUpdate([{ id: 'x' }, { id: 'y' }]).id, 'x');
   assert.strictEqual(twg.latestGoalUpdate([]), null);
+});
+
+// 18. Tier B: a Closed issue is never re-prioritised and gets no stale
+//     signal, even with risk signals (Bug + crash keyword + no goal +
+//     10 days quiet). The name fallback covers inline issues that
+//     carry no statusCategory.
+test('closed issue keeps its priority and gets no stale signal', () => {
+  const result = triageIssue(
+    {
+      key: 'TRIAGE-21',
+      summary: 'Login page crashes on old browsers',
+      description: 'Crash on submit.',
+      issueType: 'Bug',
+      status: 'Closed',
+      priority: 'Medium',
+      assignee: { accountId: 'ben', displayName: 'Ben' },
+      updated: daysAgo(10),
+      created: daysAgo(20),
+    },
+    {
+      goals: [],
+      comments: [],
+      pullRequests: [],
+      deployments: [],
+      assigneeWorkload: { activeCount: 2 },
+      teamWorkloads: TEAM,
+    },
+    NOW
+  );
+  assert.strictEqual(result.score, 4); // no-goal + bug + urgency; no stale
+  assert.strictEqual(result.recommendedPriority, 'Medium');
+  assert.strictEqual(result.priorityChanged, false);
+  assert.ok(!result.signals.some((signal) => signal.id === 'stale'));
+  assert.ok(result.priorityReasons[0].includes('Done'));
+});
+
+// 19. Tier B: a Resolved issue with statusCategory "done" (the live
+//     Jira path) is treated as Done the same way.
+test('resolved issue with done category keeps its priority', () => {
+  const result = triageIssue(
+    {
+      key: 'TRIAGE-22',
+      summary: 'Login page crashes on old browsers',
+      description: 'Crash on submit.',
+      issueType: 'Bug',
+      status: 'Resolved',
+      statusCategory: 'done',
+      priority: 'Medium',
+      assignee: { accountId: 'ben', displayName: 'Ben' },
+      updated: daysAgo(10),
+      created: daysAgo(20),
+    },
+    {
+      goals: [],
+      comments: [],
+      pullRequests: [],
+      deployments: [],
+      assigneeWorkload: { activeCount: 2 },
+      teamWorkloads: TEAM,
+    },
+    NOW
+  );
+  assert.strictEqual(result.score, 4);
+  assert.strictEqual(result.recommendedPriority, 'Medium');
+  assert.strictEqual(result.priorityChanged, false);
+  assert.ok(!result.signals.some((signal) => signal.id === 'stale'));
+});
+
+// 20. Tier B: "metadata loss" must not trigger on "data loss".
+test('metadata loss does not trigger the urgency signal', () => {
+  const result = triageIssue(
+    {
+      key: 'TRIAGE-23',
+      summary: 'Fix metadata loss in export',
+      description: '',
+      issueType: 'Task',
+      status: 'In Progress',
+      priority: 'Low',
+      assignee: { accountId: 'ben', displayName: 'Ben' },
+      updated: daysAgo(1),
+      created: daysAgo(2),
+    },
+    {
+      goals: [{ id: 'goal-4' }],
+      comments: [],
+      pullRequests: [],
+      deployments: [],
+      assigneeWorkload: { activeCount: 2 },
+      teamWorkloads: TEAM,
+    },
+    NOW
+  );
+  assert.strictEqual(result.score, 0);
+  assert.ok(!result.signals.some((signal) => signal.id === 'urgency-keywords'));
+});
+
+// 21. Tier B: a real "data loss" (and "data losses") still triggers
+//     the urgency signal.
+test('real data loss still triggers the urgency signal', () => {
+  const base = {
+    issueType: 'Task',
+    status: 'In Progress',
+    priority: 'Low',
+    assignee: { accountId: 'ben', displayName: 'Ben' },
+    updated: daysAgo(1),
+    created: daysAgo(2),
+  };
+  const context = {
+    goals: [{ id: 'goal-5' }],
+    comments: [],
+    pullRequests: [],
+    deployments: [],
+    assigneeWorkload: { activeCount: 2 },
+    teamWorkloads: TEAM,
+  };
+  const singular = triageIssue(
+    { ...base, key: 'TRIAGE-24', summary: 'Production data loss after deploy', description: '' },
+    context,
+    NOW
+  );
+  assert.strictEqual(singular.score, 2);
+  assert.ok(singular.signals.some((signal) => signal.id === 'urgency-keywords'));
+  const plural = triageIssue(
+    { ...base, key: 'TRIAGE-25', summary: 'Production data losses after deploy', description: '' },
+    context,
+    NOW
+  );
+  assert.strictEqual(plural.score, 2);
+  assert.ok(plural.signals.some((signal) => signal.id === 'urgency-keywords'));
+});
+
+// 22. Tier B: unknown priority names normalise to Medium (no index
+//     corruption from custom Jira priorities).
+test('unknown priority names normalise to Medium', () => {
+  for (const priority of ['Blocker', 'P0', 'Critical', 'Minor', 'Trivial']) {
+    const result = triageIssue(
+      {
+        key: 'TRIAGE-26',
+        summary: 'Review the onboarding copy',
+        description: '',
+        issueType: 'Task',
+        status: 'To Do',
+        priority,
+        assignee: { accountId: 'ben', displayName: 'Ben' },
+        updated: daysAgo(1),
+        created: daysAgo(2),
+      },
+      {
+        goals: [{ id: 'goal-6' }],
+        comments: [],
+        pullRequests: [],
+        deployments: [],
+        assigneeWorkload: { activeCount: 2 },
+        teamWorkloads: TEAM,
+      },
+      NOW
+    );
+    assert.strictEqual(result.currentPriority, 'Medium');
+    assert.strictEqual(result.recommendedPriority, 'Medium');
+    assert.strictEqual(result.priorityChanged, false);
+  }
+});
+
+// 23. Tier B: adfToText flattens ADF to plain text, null-safe.
+test('adfToText flattens ADF and handles nulls', () => {
+  assert.strictEqual(adfToText(null), '');
+  assert.strictEqual(adfToText(undefined), '');
+  assert.strictEqual(adfToText('plain string'), 'plain string');
+  assert.strictEqual(
+    adfToText({
+      type: 'doc',
+      version: 1,
+      content: [
+        {
+          type: 'paragraph',
+          content: [{ type: 'text', text: 'Hello' }, { type: 'text', text: 'world' }],
+        },
+      ],
+    }),
+    'Hello world'
+  );
+  assert.strictEqual(
+    adfToText([{ type: 'text', text: 'one' }, { type: 'text', text: 'two' }]),
+    'one two'
+  );
+  assert.strictEqual(adfToText({ type: 'paragraph' }), '');
+  assert.strictEqual(adfToText({ type: 'text' }), '');
+  assert.strictEqual(adfToText({}), '');
+});
+
+// 24. Tier B: the team lookup is skipped when the assignee is within
+//     the limit — no team queries run and teamWorkloads stays empty,
+//     while the triage still recommends keeping the assignee.
+asyncTest('twg team lookup skipped when assignee within limit', async () => {
+  const seen = [];
+  const client = fakeTwgClient((op, vars) => {
+    seen.push(op);
+    switch (op) {
+      case 'triage_echo':
+        return { data: { echo: 'Hello World!' } };
+      case 'triage_workItemGoals':
+        return { data: { jiraWorkItemGoals: connection([{ id: 'g-1', name: 'Ship v2' }]) } };
+      case 'triage_workItemComments':
+        return { data: { jiraWorkItemComments: connection([]) } };
+      case 'triage_linkedPullRequests':
+        return { data: { jiraWorkItemLinkedExternalPullRequests: connection([]) } };
+      case 'triage_linkedDeployments':
+        return { data: { jiraWorkItemLinkedExternalDeployments: connection([]) } };
+      case 'triage_assignedWork':
+        return {
+          data: {
+            atlassianUserAssignedJiraWorkItems: connection([
+              { id: 'i-1', key: 'KAN-2', status: { name: 'In Progress' } },
+              { id: 'i-2', key: 'KAN-3', status: { name: 'To Do' } },
+            ]),
+          },
+        };
+      default:
+        return { data: {} };
+    }
+  });
+  const issue = {
+    id: '10000',
+    key: 'KAN-21',
+    summary: 'Add a help link to the settings page',
+    description: '',
+    issueType: 'Task',
+    status: 'To Do',
+    priority: 'Medium',
+    assignee: { accountId: 'u-assignee', displayName: 'Assignee' },
+    updated: daysAgo(1),
+    created: daysAgo(2),
+  };
+  const context = await twg.fetchTriageContext(client, issue, 'cloud-1');
+  assert.strictEqual(context.assigneeWorkload.activeCount, 2);
+  assert.deepStrictEqual(context.teamWorkloads, []);
+  assert.ok(!seen.includes('triage_userTeams'));
+  assert.ok(!seen.includes('triage_teamMembers'));
+  const result = triageIssue(issue, context, NOW);
+  assert.strictEqual(result.assignee.action, 'keep');
+});
+
+// 25. Tier B: the team lookup still runs when the assignee is
+//     overloaded, and the reassign suggestion appears (regression
+//     for the short-circuit above).
+asyncTest('twg team lookup runs when assignee overloaded', async () => {
+  const seen = [];
+  const client = fakeTwgClient((op, vars) => {
+    seen.push(op);
+    switch (op) {
+      case 'triage_echo':
+        return { data: { echo: 'Hello World!' } };
+      case 'triage_workItemGoals':
+        return { data: { jiraWorkItemGoals: connection([{ id: 'g-1', name: 'Ship v2' }]) } };
+      case 'triage_workItemComments':
+        return { data: { jiraWorkItemComments: connection([]) } };
+      case 'triage_linkedPullRequests':
+        return { data: { jiraWorkItemLinkedExternalPullRequests: connection([]) } };
+      case 'triage_linkedDeployments':
+        return { data: { jiraWorkItemLinkedExternalDeployments: connection([]) } };
+      case 'triage_assignedWork': {
+        if (vars.userId === 'ari:cloud:identity::user/u-assignee') {
+          return {
+            data: {
+              atlassianUserAssignedJiraWorkItems: connection([
+                { id: 'i-1', key: 'KAN-2', status: { name: 'In Progress' } },
+                { id: 'i-2', key: 'KAN-3', status: { name: 'To Do' } },
+                { id: 'i-3', key: 'KAN-4', status: { name: 'In Progress' } },
+                { id: 'i-4', key: 'KAN-5', status: { name: 'To Do' } },
+                { id: 'i-5', key: 'KAN-6', status: { name: 'In Progress' } },
+                { id: 'i-6', key: 'KAN-7', status: { name: 'To Do' } },
+                { id: 'i-7', key: 'KAN-8', status: { name: 'In Progress' } },
+              ]),
+            },
+          };
+        }
+        if (vars.userId === 'ari:cloud:identity::user/u1') {
+          return {
+            data: {
+              atlassianUserAssignedJiraWorkItems: connection([
+                { id: 'i-9', key: 'KAN-9', status: { name: 'To Do' } },
+              ]),
+            },
+          };
+        }
+        if (vars.userId === 'ari:cloud:identity::user/u2') {
+          return {
+            data: {
+              atlassianUserAssignedJiraWorkItems: connection([
+                { id: 'i-10', key: 'KAN-10', status: { name: 'To Do' } },
+                { id: 'i-11', key: 'KAN-11', status: { name: 'In Progress' } },
+                { id: 'i-12', key: 'KAN-12', status: { name: 'To Do' } },
+              ]),
+            },
+          };
+        }
+        return { data: { atlassianUserAssignedJiraWorkItems: connection([]) } };
+      }
+      case 'triage_userTeams':
+        return { data: { atlassianUserInTeams: connection([{ id: 'ari:cloud:identity::team/t-1', displayName: 'Squad' }]) } };
+      case 'triage_teamMembers':
+        return {
+          data: {
+            atlassianTeamMembers: connection([
+              { id: 'ari:cloud:identity::user/u1', accountId: 'u1', name: 'Uma' },
+              { id: 'ari:cloud:identity::user/u2', accountId: 'u2', name: 'Vic' },
+            ]),
+          },
+        };
+      default:
+        return { data: {} };
+    }
+  });
+  const issue = {
+    id: '10000',
+    key: 'KAN-22',
+    summary: 'Review the onboarding copy',
+    description: '',
+    issueType: 'Task',
+    status: 'To Do',
+    priority: 'Medium',
+    assignee: { accountId: 'u-assignee', displayName: 'Assignee' },
+    updated: daysAgo(1),
+    created: daysAgo(2),
+  };
+  const context = await twg.fetchTriageContext(client, issue, 'cloud-1');
+  assert.strictEqual(context.assigneeWorkload.activeCount, 7);
+  assert.ok(seen.includes('triage_userTeams'));
+  assert.ok(seen.includes('triage_teamMembers'));
+  assert.deepStrictEqual(context.teamWorkloads, [
+    { accountId: 'u1', displayName: 'Uma', activeCount: 1 },
+    { accountId: 'u2', displayName: 'Vic', activeCount: 3 },
+  ]);
+  const result = triageIssue(issue, context, NOW);
+  assert.strictEqual(result.assignee.action, 'reassign');
+  assert.strictEqual(result.assignee.accountId, 'u1');
 });
 
 (async () => {

@@ -54,8 +54,10 @@ const PRIORITY_RANKS = {
 const STALE_AFTER_DAYS = 7;
 const OVERLOAD_THRESHOLD = 5;
 
-// Word-boundary match so "download" does not trigger on "down".
-const URGENCY_PATTERN = /\b(crash|outage|down|security|breach|blocking|urgent)\b|data loss/i;
+// Word-boundary match so "download" does not trigger on "down" and
+// "metadata loss" does not trigger on "data loss". "data losses" still
+// matches via the optional (es)? suffix.
+const URGENCY_PATTERN = /\b(crash|outage|down|security|breach|blocking|urgent|data loss(es)?)\b/i;
 
 function normalisePriority(priority) {
   if (priority && Object.prototype.hasOwnProperty.call(PRIORITY_RANKS, priority)) {
@@ -98,11 +100,35 @@ function workloadText(member) {
 }
 
 /**
+ * Extract plain text from a Jira description in Atlassian Document
+ * Format (ADF). The urgency-keyword scan needs text, and Jira Cloud
+ * stores descriptions as ADF, not as a plain string. Null-safe and
+ * recursive: null -> '', a plain string -> itself, an array -> the
+ * joined children, a node with .text -> that text, a node with
+ * .content -> the recursion. Kept here (not in index.js) so the plain
+ * Node test harness can require it; index.js imports it from here.
+ */
+function adfToText(node) {
+  if (!node) return '';
+  if (typeof node === 'string') return node;
+  if (Array.isArray(node)) {
+    return node.map((child) => adfToText(child)).join(' ');
+  }
+  if (typeof node.text === 'string') return node.text;
+  if (Array.isArray(node.content)) {
+    return node.content.map((child) => adfToText(child)).join(' ');
+  }
+  return '';
+}
+
+/**
  * Triage one Jira issue.
  *
  * @param {object} issue - { key, summary, description, issueType, status,
- *   priority, assignee: { accountId, displayName } | null,
- *   updated, created }
+ *   statusCategory, priority, assignee: { accountId, displayName } | null,
+ *   updated, created }. `statusCategory` is the Jira status category
+ *   key ("done" for Done/Closed/Resolved); when absent, the status
+ *   name is matched against done/closed/resolved instead.
  * @param {object} context - { goals, comments, pullRequests, deployments,
  *   assigneeWorkload: { activeCount },
  *   teamWorkloads: [{ accountId, displayName, activeCount }] }
@@ -132,7 +158,13 @@ function triageIssue(issue, context, nowMs) {
 
   const currentPriority = normalisePriority(issue && issue.priority);
   const status = (issue && issue.status) || 'To Do';
-  const isDone = /done/i.test(status);
+  // Done means the Jira status category is "done" (e.g. Done, Closed,
+  // Resolved) OR the status name itself is done/closed/resolved
+  // (full-name match, not substring — "Undone" is not Done). The
+  // category comes from toIssueShape; inline issues (Rovo/MCP, tests)
+  // that carry no category still work through the name fallback.
+  const statusCategory = (issue && issue.statusCategory) || '';
+  const isDone = /^done$/i.test(statusCategory) || /^(done|closed|resolved)$/i.test(status);
   const signals = [];
   const nextSteps = [];
   let score = 0;
@@ -337,6 +369,7 @@ function triageIssue(issue, context, nowMs) {
 
 module.exports = {
   triageIssue,
+  adfToText,
   PRIORITY_RANKS,
   STALE_AFTER_DAYS,
   OVERLOAD_THRESHOLD,

@@ -90,7 +90,7 @@ data. See [PRIVACY.md](PRIVACY.md) and [TERMS.md](TERMS.md).
 
 ```bash
 npm install
-npm test                          # 18 tests, triage rules + Teamwork Graph client
+npm test                          # 26 tests, triage rules + Teamwork Graph client
 node test/syntax-check.js         # parses all src files including JSX
 python3 test/validate-manifest.py # 54 manifest structure checks
 npm run lint                      # eslint, clean
@@ -121,7 +121,7 @@ triage-context/
 ├── prompts/
 │   └── prompt.md                # Rovo agent prompt
 └── test/
-    ├── triage.test.js           # 18 tests
+    ├── triage.test.js           # 26 tests
     ├── syntax-check.js
     └── validate-manifest.py
 ```

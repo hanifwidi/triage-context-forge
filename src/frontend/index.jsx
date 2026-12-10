@@ -6,7 +6,7 @@
  *     with its reason, from the deterministic rules in triage.js;
  *   - the risk signals behind the recommendation;
  *   - linked goals and recent comments from the Teamwork Graph
- *     context (empty in phase 1, live in phase 2).
+ *     context (live since phase 2).
  *
  * The panel works fully WITHOUT Rovo: the recommendation is computed by
  * the resolver, not by an LLM. Rovo Chat is mentioned only as a hint;
@@ -70,6 +70,7 @@
 
 import React, { useCallback, useEffect, useState, Fragment } from 'react';
 import ForgeReconciler, {
+  Button,
   Heading,
   Text,
   useProductContext,
@@ -166,6 +167,9 @@ const App = () => {
       {!loading && result && !result.ok && (
         <Fragment>
           <Text>{result.message}</Text>
+          {issueId && (
+            <Button onClick={() => load({ issueId })}>Try again</Button>
+          )}
         </Fragment>
       )}
 
@@ -248,6 +252,31 @@ const App = () => {
                   {comment.content ? truncate(comment.content, 140) : '(empty comment)'}
                 </Text>
               ))
+            )}
+          </Fragment>
+
+          <Fragment>
+            <Heading size="small">Linked work</Heading>
+            {sources.pullRequests === 'error' || sources.deployments === 'error' ? (
+              <Text>Linked work could not be read from Teamwork Graph.</Text>
+            ) : !triageContext ||
+              (triageContext.pullRequests.length === 0 &&
+                triageContext.deployments.length === 0) ? (
+              <Text>No linked pull requests or deployments.</Text>
+            ) : (
+              <Fragment>
+                {triageContext.pullRequests.map((pr, index) => (
+                  <Text key={`pr-${index}`}>
+                    • {pr.title || pr.id} — {pr.state || 'unknown'}
+                  </Text>
+                ))}
+                {triageContext.deployments.map((deployment, index) => (
+                  <Text key={`deployment-${index}`}>
+                    • {deployment.displayName || deployment.id} —{' '}
+                    {deployment.state || 'unknown'}
+                  </Text>
+                ))}
+              </Fragment>
             )}
           </Fragment>
 

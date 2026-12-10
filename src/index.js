@@ -31,7 +31,7 @@
 
 import api, { route } from '@forge/api';
 import Resolver from '@forge/resolver';
-import { triageIssue } from './triage';
+import { triageIssue, adfToText } from './triage';
 import { fetchTriageContext, fetchAssigneeWorkload, fetchGoalUpdates, userAriFromAccountId } from './twg';
 import { SAMPLE_ISSUE, SAMPLE_CONTEXT } from './sample-issue';
 
@@ -45,25 +45,10 @@ import { SAMPLE_ISSUE, SAMPLE_CONTEXT } from './sample-issue';
 const JIRA_LIVE = true;
 
 /**
- * Extract plain text from a Jira description in Atlassian Document
- * Format (ADF). The urgency-keyword scan in triage.js needs text, and
- * Jira Cloud stores descriptions as ADF, not as a plain string.
- */
-function adfToText(node) {
-  if (!node) return '';
-  if (typeof node === 'string') return node;
-  if (Array.isArray(node)) {
-    return node.map((child) => adfToText(child)).join(' ');
-  }
-  if (typeof node.text === 'string') return node.text;
-  if (Array.isArray(node.content)) {
-    return node.content.map((child) => adfToText(child)).join(' ');
-  }
-  return '';
-}
-
-/**
- * Map a Jira REST issue to the shape triage.js expects.
+ * Map a Jira REST issue to the shape triage.js expects. The status
+ * category key is passed through so triage.js can treat Closed and
+ * Resolved (category "done") as Done; when Jira does not return it,
+ * the field is '' and triage.js falls back to the status name.
  */
 function toIssueShape(jiraIssue) {
   const fields = (jiraIssue && jiraIssue.fields) || {};
@@ -74,6 +59,7 @@ function toIssueShape(jiraIssue) {
     description: adfToText(fields.description),
     issueType: (fields.issuetype && fields.issuetype.name) || '',
     status: (fields.status && fields.status.name) || '',
+    statusCategory: (fields.status && fields.status.statusCategory && fields.status.statusCategory.key) || '',
     priority: (fields.priority && fields.priority.name) || '',
     assignee: fields.assignee
       ? {

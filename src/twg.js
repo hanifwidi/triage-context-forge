@@ -56,11 +56,10 @@
  *      would leave the panel showing bare ARIs.
  */
 
-// TODO(PHASE 2): TWG_LIVE is true since step 2 (9 Dec 2026). The live
-// deploy must still prove: the echo passes, the curated queries accept
-// the built ARIs, and the org admin granted the new graph scopes.
-// If the panel shows a Teamwork Graph note, read `forge logs`: every
-// failed query is logged there (failure-only; successes leave no logs).
+// TWG_LIVE is true since 9 Dec 2026 and verified live on the dev and
+// demo sites. If the panel shows a Teamwork Graph note, read
+// `forge logs`: every failed query is logged there (failure-only;
+// successes leave no logs).
 const TWG_LIVE = true;
 
 // The API caps `first` at 25. Asking for more returns an error.
@@ -241,8 +240,8 @@ function buildUserGoalsAndProjectsQuery(userAri) {
  * Latest updates for one goal.
  * Curated field: atlassianGoalUpdates(goalId: ID!)
  * Node: AtlassianGoalUpdate { id, summary, createdAt, newState,
- * newScore }. Used by the get-goal-progress action (still a stub in
- * index.js); the panel does not call it yet.
+ * newScore }. Used by the get-goal-progress action; the panel does
+ * not call it yet.
  */
 function buildGoalUpdatesQuery(goalAri) {
   return {
@@ -356,9 +355,8 @@ function openWorkItems(items) {
   );
 }
 
-// Reserved for the get-goal-progress / user goals-projects wiring
-// (follow-up after phase 2 step 2); kept here so the mapping is
-// written once.
+// Used by the get-goal-progress / user goals-projects wiring; kept
+// here so the mapping is written once.
 // eslint-disable-next-line no-unused-vars
 function mapGoalOrProject(node) {
   return {
@@ -636,30 +634,41 @@ async function fetchTriageContext(apiClient, issue, cloudId) {
     // each, in parallel, capped at 12 members) — never invented: a
     // member whose workload query fails gets activeCount null, and
     // triage.js sorts unknown workloads last and says so.
-    try {
-      const teamsRes = await runTwgQuery(apiClient, buildUserTeamsQuery(assigneeAri));
-      if (teamsRes.ok) {
-        const teams = nodesFrom(teamsRes.data, 'atlassianUserInTeams', mapTeam);
-        const membersByTeam = await Promise.all(
-          teams.slice(0, 3).map((team) => runTwgQuery(apiClient, buildTeamMembersQuery(team.id)))
-        );
-        const members = membersByTeam.flatMap((teamRes) => (
-          teamRes.ok ? nodesFrom(teamRes.data, 'atlassianTeamMembers', mapMember) : []
-        ));
-        const memberWorkloads = await Promise.all(
-          members
-            .filter((member) => member.accountId)
-            .slice(0, 12)
-            .map(async (member) => {
-          const workloadRes = await fetchAssigneeWorkload(apiClient, userAriFromAccountId(member.accountId));
-          if (!workloadRes.ok) return { accountId: member.accountId, displayName: member.displayName, activeCount: null };
-          return { accountId: member.accountId, displayName: member.displayName, activeCount: workloadRes.activeCount };
-            })
-        );
-        teamWorkloads = memberWorkloads;
+    //
+    // The team lookup is skipped entirely when the assignee exists
+    // and is within the overload limit of 5: triage.js only reads
+    // teamWorkloads in the reassign branch (assignee overloaded) and
+    // the assign branch (no assignee — never reached from this block),
+    // so the common case drops from ~22 GraphQL calls to ~6 with an
+    // identical triage output. When the workload could not be read or
+    // is over the limit, the lookup runs as before (conservative).
+    const assigneeWithinLimit = workloadRes.ok && workloadRes.activeCount <= 5;
+    if (!assigneeWithinLimit) {
+      try {
+        const teamsRes = await runTwgQuery(apiClient, buildUserTeamsQuery(assigneeAri));
+        if (teamsRes.ok) {
+          const teams = nodesFrom(teamsRes.data, 'atlassianUserInTeams', mapTeam);
+          const membersByTeam = await Promise.all(
+            teams.slice(0, 3).map((team) => runTwgQuery(apiClient, buildTeamMembersQuery(team.id)))
+          );
+          const members = membersByTeam.flatMap((teamRes) => (
+            teamRes.ok ? nodesFrom(teamRes.data, 'atlassianTeamMembers', mapMember) : []
+          ));
+          const memberWorkloads = await Promise.all(
+            members
+              .filter((member) => member.accountId)
+              .slice(0, 12)
+              .map(async (member) => {
+                const memberWorkloadRes = await fetchAssigneeWorkload(apiClient, userAriFromAccountId(member.accountId));
+                if (!memberWorkloadRes.ok) return { accountId: member.accountId, displayName: member.displayName, activeCount: null };
+                return { accountId: member.accountId, displayName: member.displayName, activeCount: memberWorkloadRes.activeCount };
+              })
+          );
+          teamWorkloads = memberWorkloads;
+        }
+      } catch (error) {
+        teamWorkloads = [];
       }
-    } catch (error) {
-      teamWorkloads = [];
     }
   }
 
