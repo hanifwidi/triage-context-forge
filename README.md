@@ -1,165 +1,158 @@
 # Triage Context — Forge app for Codegeist 2026
 
-A Forge app that triages Jira issues using Teamwork Graph context
-(goals, people, decisions, linked work). One app targets four prizes:
-the **Apps for Software Teams** main prize plus the **Best Rovo /
-Assignable Agents**, **Best app with Atlassian MCP** and **Best apps
-with Teamwork Graph integration** bonuses.
+## ▶️ Install Triage Context on Jira (live production app)
 
-Category: Apps for Software Teams. Submission deadline: 23 Dec 2026
-03:00 WIB (22 Dec 12:00 PT). Internal target: submit 21 Dec 2026.
+**[Install Triage Context — production v2.1.0](https://developer.atlassian.com/console/install/7ed3d17a-6846-47de-80e4-720234866eab?signature=AYABeHxR8GXvI4xmgGAN0jrqmNgAAAADAAdhd3Mta21zAEthcm46YXdzOmttczp1cy13ZXN0LTI6NzA5NTg3ODM1MjQzOmtleS83MDVlZDY3MC1mNTdjLTQxYjUtOWY5Yi1lM2YyZGNjMTQ2ZTcAuAECAQB4CxqLTo9l4lqXuFjNim1xJM%2Bp%2F3TVP9xHS2BrU5DRRucBgLKNZWO78QeuKACoHO6VzwAAAH4wfAYJKoZIhvcNAQcGoG8wbQIBADBoBgkqhkiG9w0BBwEwHgYJYIZIAWUDBAEuMBEEDOJUyXp3%2FXlhjTxn%2BQIBEIA7%2FducjgNASlserfmpeHQrdW2ECE6tGLccW%2FP8E%2BPGshzZpDnYZMvw9RcQW3vlScQqYK25%2BpBBxwjhzwoAB2F3cy1rbXMAS2Fybjphd3M6a21zOmV1LXdlc3QtMTo3MDk1ODc4MzUyNDM6a2V5LzQ2MzBjZTZiLTAwYzMtNGRlMi04NzdiLTYyN2UyMDYwZTVjYwC4AQICAHi9bVMAkme4qVQX1fQHo6ePw3H40A7cGfz7yrmSfBWMXgF9FGGc90rL4%2FP3bj%2FkCamdAAAAfjB8BgkqhkiG9w0BBwagbzBtAgEAMGgGCSqGSIb3DQEHATAeBglghkgBZQMEAS4wEQQMkjdbRw%2FajryRQKfvAgEQgDuetIUhAplB4sau3XaC%2FRM1eM%2FKsXE1yoKkdvuknBJzSE5HRb3vtnhbHYvA6KpcGueJw4Wo%2FzndnE1G1AAHYXdzLWttcwBLYXJuOmF3czprbXM6dXMtZWFzdC0xOjcwOTU4NzgzNTI0MzprZXkvNmMxMjBiYTAtNGNkNS00OTg1LWI4MmUtNDBhMDQ5NTJjYzU3ALgBAgIAeDYASx0XCjkny4iLV6vz%2BKtEGSGT6kdt0QRpkn6D%2FlVEAd1bXPglL5vk9HG3brm4U0YAAAB%2BMHwGCSqGSIb3DQEHBqBvMG0CAQAwaAYJKoZIhvcNAQcBMB4GCWCGSAFlAwQBLjARBAy3eaPGfnfpfGYPLwACARCAO47a%2FwlXJ83fD%2FrYmRSWygea3SQs5lsldGnn%2Fhp3BKD5z0WX6hOsS%2BPEsgUvLaJ5tyn7jJzNr4cfkwvEAgAAAAAMAAAQAAAAAAAAAAAAAAAAAH4bjcX9KE7sdoH9ljU%2FN%2Bf%2F%2F%2F%2F%2FAAAAAQAAAAAAAAAAAAAAAQAAADIPcrqvPbs5dvpF302ymj13IwGA4AW1bkYkBxU4TZz5tKYMJ%2BwEjMU%2F8vZKYYkn1s0uBtSwd8su%2Bz%2Bs56x1qhAoRxA%3D&product=jira)**
 
-## How it works
+One click installs the app on your Jira site. No configuration needed — open any
+issue and the Triage Context panel appears with a live recommendation. To try the
+Rovo agent, open Rovo Chat on the same site and pick "Triage Context Agent".
 
-A Jira issue panel shows the triage recommendation for the open issue:
-recommended priority, assignee suggestion and next steps, each with its
-reason, plus the risk signals behind them. The recommendation comes
-from deterministic rules in `src/triage.js`, so the panel works fully
-WITHOUT Rovo. The Rovo agent (Rovo Chat) and the MCP tools reuse the
-same actions and the same rules, so the panel and the agent can never
-disagree. The agent only phrases the result; it never decides it.
+🎥 **Demo video (67 seconds):** https://www.youtube.com/watch?v=9h4WB6wVbSA
 
-No Forge LLM API is used anywhere in this app. The "intelligence" is
-the rules plus Rovo, which is the platform AI, not Forge LLM.
+---
 
-## Phase 1 status (9 Dec 2026, code-only)
+Triage Context is a Forge app that answers the three questions every triage
+meeting starts with: is this issue important, who should own it, and is it
+still alive? It triages Jira issues using live Teamwork Graph context — goals,
+people, decisions, and linked work.
 
-Built and validated locally without any Atlassian auth. The Forge CLI
-cannot authenticate from the build VM (the vault token is not swapped
-inside Basic auth), so no deploy, install, tunnel or login was
-attempted here. Deployment happens from Hanif's own computer; see
-"Deploy from your computer" below.
+**Category:** Apps for Software Teams.
+**Bonus prize selected:** Best apps with Teamwork Graph integration. (Devpost's
+bonus field is single-choice, so only one could be selected. The Rovo agent and
+MCP actions below are shipped capabilities of the same app, not separate entries.)
 
-What works now:
+## One app, three surfaces, one engine
 
-- `manifest.yml` — all four modules in one manifest: `jira:issuePanel`,
-  `rovo:agent`, `rovo:skill`, `rovo:mcp`, plus three shared read-only
-  actions and four functions. Validated by `test/validate-manifest.py`
-  (54 checks).
-- `src/triage.js` — deterministic triage rules with tests
-  (`npm test`, 9 tests). Pure functions, no Forge imports.
-- `src/twg.js` — Teamwork Graph query builders with the exact curated
-  field names and arguments from the official reference. The live fetch
-  is stubbed (`TWG_LIVE = false`): it returns an empty context with a
-  note, and makes no network call.
-- `src/index.js` — panel resolver plus the three action handlers. The
-  live Jira read is stubbed (`JIRA_LIVE = false`): triage runs on an
-  inline issue, or returns a clear not-wired error.
-- `src/frontend/index.jsx` — UI Kit issue panel (recommendation,
-  signals, goals, decisions, sample preview). All strings English.
-- `skills/triage-context/` — Rovo skill (`SKILL.md` + rubric reference).
-- `prompts/prompt.md` — Rovo agent prompt.
+The same deterministic triage engine (`src/triage.js`) drives all three
+surfaces, so the panel, the agent, and the MCP tools can never disagree:
 
-What is stubbed (phase 2):
+| Surface | What it does |
+|---------|--------------|
+| **Jira issue panel** | Shows the live triage recommendation on any open issue: recommended priority, assignee suggestion, next steps, and the risk signals behind them. Works fully without Rovo. |
+| **Rovo agent — "Triage Context Agent"** | Gives the same recommendation conversationally in Rovo Chat. Ask "Triage this issue" and it answers from the same live context, plus goal progress when a linked goal matters. |
+| **MCP actions** | `get-triage-context`, `get-assignee-workload`, and `get-goal-progress` expose the same live reads to other agents and tools. |
 
-- Live Jira issue read (`JIRA_LIVE` in `src/index.js`).
-- Live Teamwork Graph reads (`TWG_LIVE` in `src/twg.js`).
-- Live workload and goal-update actions (return a not-wired error
-  instead of invented numbers).
-- The panel shows a labelled "Preview with sample issue" button while
-  the live read is not wired. The sample data is fictional and is never
-  presented as real Jira data. Remove it once the live read works.
+The Rovo agent only phrases the result — it never decides it. No Forge LLM API
+is used anywhere in this app.
 
-## File structure
+## How the recommendation works
 
-```text
-triage-context/
-├── manifest.yml                 # modules, actions, functions, scopes
-├── package.json
-├── README.md                    # this file
-├── .eslintrc.json
-├── src/
-│   ├── index.js                 # resolver + action handlers
-│   ├── triage.js                # deterministic triage rules
-│   ├── twg.js                   # Teamwork Graph client (stubbed live)
-│   ├── sample-issue.js          # fictional sample data for preview
-│   └── frontend/
-│       └── index.jsx            # UI Kit issue panel
-├── skills/
-│   └── triage-context/
-│       ├── SKILL.md
-│       └── references/
-│           └── triage-rubric.md
-├── prompts/
-│   └── prompt.md                # Rovo agent prompt
-└── test/
-    ├── triage.test.js           # triage + twg builder tests
-    ├── syntax-check.js          # parses all src files (build equivalent)
-    └── validate-manifest.py     # manifest structure checks
-```
+Every signal adds a weight to a risk score. The score maps to a priority floor,
+and the recommendation is the HIGHER of the current priority and that floor.
+Triage only ever raises a priority — it never silently lowers one. A Done issue
+is never re-prioritised.
+
+| Score | Priority floor |
+|-------|----------------|
+| 0 | Low |
+| 1 | Medium |
+| 2 | High |
+| 3 or more | Highest |
+
+| Signal | Weight | Meaning |
+|--------|--------|---------|
+| No linked goal | +1 | No goal is linked to the issue, so the work may lack direction. |
+| Stale | +1 | No activity for more than 7 days and the issue is not Done. |
+| Awaiting deploy | +1 | Open pull requests exist but no deployment is linked. |
+| Bug | +1 | The issue type is Bug. |
+| Urgency keywords | +2 | The summary or description mentions a crash, outage, security issue, or blocker (word-boundary matched, so "download" never triggers on "down"). |
+| Assignee overloaded | +0 | The assignee has more than 5 active work items. This changes the assignee recommendation, not the priority. |
+
+The assignee is kept when their open work items stay within the limit of 5;
+otherwise the least-loaded teammate is suggested. Nothing is invented: when
+Teamwork Graph cannot be read, the app says so instead of making up a number.
+A failed read never masquerades as "no goals" or "no pull requests".
+
+## Live, not a stub
+
+Everything the app shows is a live read from Jira and Teamwork Graph:
+
+- **Live Jira read** — the panel loads the real issue through the Jira REST API.
+- **Live Teamwork Graph read** — goals, recent comments, linked pull requests,
+  deployments, assignee workload, and team workloads come from curated
+  Teamwork Graph queries (named operations, variables, inline fragments).
+- **Live actions** — `get-assignee-workload` and `get-goal-progress` return
+  real values from the graph; on failure they return an explicit error with
+  no invented count.
+
+**Verified live (9 Dec 2026):** panel on KAN-1 ("Create your first tasks")
+shows Recommended priority High, "Kuil Haia has 3 active work items, within
+the limit of 5", and 1 next step. Panel and Rovo agent on demo issue CLSD-2
+agree: Recommended priority High (from Medium), stale 1,365 days, no linked
+goal, assignee Mitch Davis with 0 active work items.
+
+**Cost to run: $0.** No LLM calls, no Forge Storage, no database, no cookies,
+no tracking, no data stored. The app only reads live Jira and Teamwork Graph
+data. See [PRIVACY.md](PRIVACY.md) and [TERMS.md](TERMS.md).
 
 ## Local checks (no auth needed)
 
 ```bash
 npm install
-npm test                          # 9 tests, triage rules + twg builders
+npm test                          # 18 tests, triage rules + Teamwork Graph client
 node test/syntax-check.js         # parses all src files including JSX
 python3 test/validate-manifest.py # 54 manifest structure checks
 npm run lint                      # eslint, clean
+forge lint                        # 0 issues (requires login + registered app id)
 ```
 
-`forge lint` cannot run here: it requires a login and a registered app
-id. `forge create` cannot run here either: non-interactive mode needs a
-developer-space-id that only a logged-in CLI can list. The app was
-therefore hand-scaffolded from the research plan; `forge register` on
-the deploy machine assigned the app id on 9 Dec 2026
-(`ari:cloud:ecosystem::app/7ed3d17a-6846-47de-80e4-720234866eab`).
+## File structure
+
+```text
+triage-context/
+├── manifest.yml                 # modules, actions, functions, 11 scopes
+├── package.json
+├── README.md                    # this file
+├── PRIVACY.md / TERMS.md        # no personal data stored, no tracking
+├── .eslintrc.json
+├── src/
+│   ├── index.js                 # resolver + action handlers (live Jira + TWG)
+│   ├── triage.js                # deterministic triage rules (single source of truth)
+│   ├── twg.js                   # Teamwork Graph client (curated queries)
+│   ├── sample-issue.js          # fictional sample data, local tests only
+│   └── frontend/
+│       └── index.jsx            # UI Kit 2 issue panel (@forge/react)
+├── skills/
+│   └── triage-context/
+│       ├── SKILL.md             # Rovo skill (3 tools)
+│       └── references/
+│           └── triage-rubric.md # rubric mirroring the deterministic rules
+├── prompts/
+│   └── prompt.md                # Rovo agent prompt
+└── test/
+    ├── triage.test.js           # 18 tests
+    ├── syntax-check.js
+    └── validate-manifest.py
+```
+
+## Versions
+
+- **Production:** v2.1.0 (Sharing distribution — the install link above).
+- **Development:** v3.2.0.
+- **App ID:** `ari:cloud:ecosystem::app/7ed3d17a-6846-47de-80e4-720234866eab`
+- **Scopes (11):** `read:jira-work`, `read:graph:issue:jira`,
+  `read:graph:user:atlassian`, `read:graph:team:atlassian`,
+  `read:graph:goal:atlassian`, `read:graph:issue-comment:jira`,
+  `read:graph:pull-request:external`, `read:graph:deployment:external`,
+  `read:graph:issue-status:jira`, `read:graph:goal-update:atlassian`,
+  `read:graph:project:atlassian`.
+- **Runtime:** Node.js 24, UI Kit 2 (`@forge/react` 12.6.1, React 18.2.0).
 
 ## Deploy from your computer
 
-Run these on a computer where you can sign in to Atlassian (Node
-22.23.4+ or 24.22.1+ required; the 2012 iMac on Catalina cannot run
-Forge CLI 16, use the laptop/PC you run Antigravity on).
+Run these on a computer where you can sign in to Atlassian (Node 22.23.4+ or
+24.x required).
 
 ```bash
 npm install -g @forge/cli
 forge login                       # use your own Forge API token
 cd triage-context
 npm install
-forge register                    # assigns the app id to manifest.yml
 forge deploy
 forge install --demo-site         # or install to your dev site
-forge tunnel                      # local dev with hot reload + logs
 ```
 
-Then, for the judge installation link (phase 2, day 8 of the plan):
-deploy to production, open the Developer Console, Distribution,
-choose Sharing (not "Sharing within organization"), and copy the link.
-
-> Note: `buffer` was a real dependency while the panel used UI Kit 1
-> (@forge/ui), which pulls in `sha.js` → `safe-buffer`, doing
-> `require('buffer')` — and Webpack 5 (used by the Forge CLI bundler)
-> no longer polyfills Node core modules, so `forge deploy` failed at
-> bundling without it. The 9 Dec 2026 UI Kit 2 migration removed
-> `@forge/ui` (the manifest declares a UI Kit 2 panel: `resource:
-> main` + `render: native`), and nothing else requires `buffer`, so
-> the `buffer` dependency was removed with it. If a future dependency
-> reintroduces a `require('buffer')` and bundling fails with "Can't
-> resolve 'buffer' in '.../node_modules/safe-buffer'", reinstall
-> `buffer@6.0.3` — the CLI bundler has no `resolve.fallback` hook and
-> no custom-webpack-config support.
-
-## Phase 2 TODO
-
-- Flip `JIRA_LIVE` after one issue read through `requestJira` returns
-  real data on the dev site.
-- Flip `TWG_LIVE` after the echo query returns data and one curated
-  query returns known data. Before flipping, confirm the node subfields
-  against the live schema (`GET .../gateway/api/graphql/twg/schema` or
-  the Query Builder) and extend the selections in `src/twg.js`.
-- Confirm whether the curated `id` argument wants the full issue ARI
-  or the numeric Jira issue id.
-- Confirm the Teamwork Graph scope names for goals and comments from
-  the official Scopes reference, uncomment the correct lines in
-  `manifest.yml`, and ask an org admin to grant them. Only
-  `read:jira-work`, `read:graph:issue:jira`, `read:graph:user:atlassian`
-  and `read:graph:team:atlassian` are verified so far.
-- UI Kit 2 confirmed 9 Dec 2026: the manifest (`resource: main` +
-  `render: native`) declares a UI Kit 2 panel, so the frontend uses
-  `@forge/react` (12.6.1) with `ForgeReconciler.render(<App />)`
-  self-bootstrapping in the iframe. The earlier UI Kit 1
-  (`@forge/ui`, exported `run`) build never rendered live — see
-  src/frontend/index.jsx header comment for the root cause.
-- Remove the sample preview from the panel once the live read works.
-- Judge-style install test on a clean site, demo video, Devpost
-  submission materials (all English).
+For a Sharing install link like the one at the top: deploy to production,
+open the Developer Console, Distribution, choose Sharing (not "Sharing within
+organization"), and copy the link.
