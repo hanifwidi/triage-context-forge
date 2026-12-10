@@ -51,19 +51,53 @@ const PRIORITY_RANKS = {
   Highest: 4,
 };
 
+const CANONICAL_PRIORITIES = {
+  lowest: 'Lowest',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  highest: 'Highest',
+};
+
+// Common custom Jira priority names mapped onto the 0..4 rank scale so
+// custom schemes preserve their real label and never get downgraded
+// (e.g. Blocker -> High) or misreported as "(currently Medium)".
+const PRIORITY_ALIASES = {
+  trivial: 0,
+  p4: 0,
+  minor: 1,
+  p3: 1,
+  normal: 2,
+  p2: 2,
+  major: 3,
+  p1: 3,
+  blocker: 4,
+  critical: 4,
+  p0: 4,
+};
+
 const STALE_AFTER_DAYS = 7;
 const OVERLOAD_THRESHOLD = 5;
 
 // Word-boundary match so "download" does not trigger on "down" and
-// "metadata loss" does not trigger on "data loss". "data losses" still
-// matches via the optional (es)? suffix.
-const URGENCY_PATTERN = /\b(crash|outage|down|security|breach|blocking|urgent|data loss(es)?)\b/i;
+// "metadata loss" does not trigger on "data loss", while common
+// inflections ("crashes", "outages", "breaches", "blocker") and
+// split-node ADF whitespace ("data  loss") still match.
+const URGENCY_PATTERN =
+  /\b(crash(es|ed|ing)?|outages?|down|security|breach(es|ed)?|block(ing|er|ers|ed)|urgent|data\s+loss(es)?)\b/i;
 
-function normalisePriority(priority) {
-  if (priority && Object.prototype.hasOwnProperty.call(PRIORITY_RANKS, priority)) {
-    return priority;
+function resolvePriority(priority) {
+  const raw = typeof priority === 'string' ? priority.trim() : '';
+  if (!raw) return { name: 'Medium', rank: PRIORITY_RANKS.Medium };
+  const key = raw.toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(CANONICAL_PRIORITIES, key)) {
+    const canonical = CANONICAL_PRIORITIES[key];
+    return { name: canonical, rank: PRIORITY_RANKS[canonical] };
   }
-  return 'Medium';
+  if (Object.prototype.hasOwnProperty.call(PRIORITY_ALIASES, key)) {
+    return { name: raw, rank: PRIORITY_ALIASES[key] };
+  }
+  return { name: raw, rank: PRIORITY_RANKS.Medium };
 }
 
 function daysSince(dateString, nowMs) {
@@ -108,17 +142,40 @@ function workloadText(member) {
  * .content -> the recursion. Kept here (not in index.js) so the plain
  * Node test harness can require it; index.js imports it from here.
  */
-function adfToText(node) {
+function adfToTextRaw(node) {
   if (!node) return '';
   if (typeof node === 'string') return node;
   if (Array.isArray(node)) {
-    return node.map((child) => adfToText(child)).join(' ');
+    return node.map((child) => adfToTextRaw(child)).join(' ');
   }
   if (typeof node.text === 'string') return node.text;
   if (Array.isArray(node.content)) {
-    return node.content.map((child) => adfToText(child)).join(' ');
+    return node.content.map((child) => adfToTextRaw(child)).join(' ');
   }
   return '';
+}
+
+function adfToText(node) {
+  return adfToTextRaw(node).replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Normalise an issue identifier from the panel, Rovo or an MCP caller
+ * into a Jira issue key (e.g. "KAN-1") or numeric issue ID ("10000").
+ * Accepts bare keys/IDs, Jira issue ARIs, browse URLs, and board URLs
+ * with ?selectedIssue=KEY.
+ */
+function normaliseIssueId(raw) {
+  if (raw === null || raw === undefined) return null;
+  const value = String(raw).trim();
+  if (!value) return null;
+  const ariMatch = /^ari:cloud:jira:[^:]+:issue\/(\d+)$/i.exec(value);
+  if (ariMatch) return ariMatch[1];
+  const browseMatch = /\/browse\/([A-Z][A-Z0-9_]*-\d+)\b/i.exec(value);
+  if (browseMatch) return browseMatch[1].toUpperCase();
+  const selectedMatch = /[?&]selectedIssue=([A-Z][A-Z0-9_]*-\d+)\b/i.exec(value);
+  if (selectedMatch) return selectedMatch[1].toUpperCase();
+  return value;
 }
 
 /**
@@ -156,7 +213,9 @@ function triageIssue(issue, context, nowMs) {
   const sources = ctx.sources || {};
   const graphFailed = (name) => ctx.live === true && sources[name] === 'error';
 
-  const currentPriority = normalisePriority(issue && issue.priority);
+  const resolvedPriority = resolvePriority(issue && issue.priority);
+  const currentPriority = resolvedPriority.name;
+  const currentPriorityRank = resolvedPriority.rank;
   const status = (issue && issue.status) || 'To Do';
   // Done means the Jira status category is "done" (e.g. Done, Closed,
   // Resolved) OR the status name itself is done/closed/resolved
@@ -171,7 +230,7 @@ function triageIssue(issue, context, nowMs) {
 
   // Signal: no linked goal. Suppressed when the goals query itself
   // failed — an unreadable goal list is not proof there is no goal.
-  if (goals.length === 0 && !graphFailed('goals')) {
+  if (!isDone && goals.length === 0 && !graphFailed('goals')) {
     signals.push({
       id: 'no-goal-link',
       label: 'No linked goal',
@@ -217,9 +276,9 @@ function triageIssue(issue, context, nowMs) {
   // Suppressed when either the pull-request or the deployment query
   // failed — an unreadable list is not proof there is no PR/deploy.
   const openPullRequests = pullRequests.filter(
-    (pr) => pr && /open/i.test(pr.state || 'open')
+    (pr) => pr && typeof pr.state === 'string' && /open/i.test(pr.state)
   );
-  if (openPullRequests.length > 0 && deployments.length === 0 && !graphFailed('pullRequests') && !graphFailed('deployments')) {
+  if (!isDone && openPullRequests.length > 0 && deployments.length === 0 && !graphFailed('pullRequests') && !graphFailed('deployments')) {
     signals.push({
       id: 'awaiting-deploy',
       label: 'Awaiting deploy',
@@ -259,7 +318,7 @@ function triageIssue(issue, context, nowMs) {
   // assignee recommendation below.
   const assignee = (issue && issue.assignee) || null;
   const assigneeActive = assigneeWorkload ? assigneeWorkload.activeCount : null;
-  const overloaded = assignee && assigneeActive !== null && assigneeActive > OVERLOAD_THRESHOLD;
+  const overloaded = !isDone && assignee && assigneeActive !== null && assigneeActive > OVERLOAD_THRESHOLD;
   if (overloaded) {
     signals.push({
       id: 'overloaded',
@@ -276,7 +335,7 @@ function triageIssue(issue, context, nowMs) {
   const priorityReasons = [];
   if (isDone) {
     priorityReasons.push('Issue is Done, so triage does not change its priority.');
-  } else if (PRIORITY_RANKS[scoreFloor] > PRIORITY_RANKS[currentPriority]) {
+  } else if (score > 0 && PRIORITY_RANKS[scoreFloor] > currentPriorityRank) {
     recommendedPriority = scoreFloor;
     signals
       .filter((signal) => signal.weight > 0)
@@ -293,7 +352,14 @@ function triageIssue(issue, context, nowMs) {
 
   // Assignee recommendation.
   let assigneeRecommendation;
-  if (!assignee) {
+  if (isDone) {
+    assigneeRecommendation = {
+      action: 'keep',
+      accountId: assignee ? assignee.accountId : null,
+      displayName: assignee ? assignee.displayName : null,
+      reason: 'Issue is Done, so no assignment change is needed.',
+    };
+  } else if (!assignee) {
     const suggestion = leastLoadedMember(teamWorkloads, null);
     assigneeRecommendation = suggestion
       ? {
@@ -347,10 +413,20 @@ function triageIssue(issue, context, nowMs) {
   }
 
   if (nextSteps.length === 0) {
-    nextSteps.push({
-      text: 'No action needed. Keep the issue moving as planned.',
-      reason: 'No risk signals were found.',
-    });
+    nextSteps.push(
+      isDone
+        ? {
+            text: 'No action needed. This issue is already Done.',
+            reason: 'Completed issues do not need triage action.',
+          }
+        : {
+            text: 'No action needed. Keep the issue moving as planned.',
+            reason:
+              signals.length === 0
+                ? 'No risk signals were found.'
+                : 'Current priority and assignment already cover the active signals.',
+          }
+    );
   }
 
   return {
@@ -370,6 +446,7 @@ function triageIssue(issue, context, nowMs) {
 module.exports = {
   triageIssue,
   adfToText,
+  normaliseIssueId,
   PRIORITY_RANKS,
   STALE_AFTER_DAYS,
   OVERLOAD_THRESHOLD,

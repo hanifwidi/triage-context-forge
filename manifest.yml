@@ -50,7 +50,7 @@ modules:
           title: Issue ID
           type: string
           required: true
-          description: The ID of the Jira issue to triage
+          description: The Jira issue key (e.g. KAN-1) or numeric issue ID (e.g. 10000)
     - key: get-assignee-workload
       name: Get assignee workload
       function: getAssigneeWorkload
@@ -62,7 +62,7 @@ modules:
           title: User ARI
           type: string
           required: true
-          description: The ARI of the Atlassian user, e.g. ari:cloud:identity::user/...
+          description: The Atlassian user ARI (e.g. ari:cloud:identity::user/...) or Jira accountId
     - key: get-goal-progress
       name: Get goal progress
       function: getGoalProgress

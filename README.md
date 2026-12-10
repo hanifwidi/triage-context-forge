@@ -29,12 +29,11 @@ surfaces, so the panel, the agent, and the MCP tools can never disagree:
 
 | Surface | What it does |
 |---------|--------------|
-| **Jira issue panel** | Shows the live triage recommendation on any open issue: recommended priority, assignee suggestion, next steps, and the risk signals behind them. Works fully without Rovo. |
+| **Jira issue panel** | Shows the live triage recommendation on any open issue: recommended priority, assignee suggestion, next steps, risk signals, clickable linked goals, recent comment decisions, and linked pull requests & deployments. Works fully without Rovo. |
 | **Rovo agent — "Triage Context Agent"** | Gives the same recommendation conversationally in Rovo Chat. Ask "Triage this issue" and it answers from the same live context, plus goal progress when a linked goal matters. |
 | **MCP actions** | `get-triage-context`, `get-assignee-workload`, and `get-goal-progress` expose the same live reads to other agents and tools. |
 
-The Rovo agent only phrases the result — it never decides it. No Forge LLM API
-is used anywhere in this app.
+Beyond phrasing the deterministic score, the Rovo agent handles the two checks that genuinely require language understanding and deeper graph traversal: flagging **decision conflicts** when a recent comment contradicts the issue's current workflow status, and pulling live `AtlassianGoalUpdate` progress (`ON_TRACK` / `AT_RISK`, score, and latest update summary) for linked goals via `get-goal-progress`. Arithmetic scoring stays 100% deterministic across all three surfaces—with no Forge LLM API calls anywhere in the app—while Rovo adds semantic contradiction detection without ever overriding or inventing priority rules.
 
 ## How the recommendation works
 
@@ -90,7 +89,7 @@ data. See [PRIVACY.md](PRIVACY.md) and [TERMS.md](TERMS.md).
 
 ```bash
 npm install
-npm test                          # 26 tests, triage rules + Teamwork Graph client
+npm test                          # 31 tests, triage rules + Teamwork Graph client
 node test/syntax-check.js         # parses all src files including JSX
 python3 test/validate-manifest.py # 54 manifest structure checks
 npm run lint                      # eslint, clean
@@ -121,7 +120,7 @@ triage-context/
 ├── prompts/
 │   └── prompt.md                # Rovo agent prompt
 └── test/
-    ├── triage.test.js           # 26 tests
+    ├── triage.test.js           # 31 tests
     ├── syntax-check.js
     └── validate-manifest.py
 ```

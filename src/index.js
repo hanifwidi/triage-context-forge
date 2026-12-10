@@ -31,7 +31,7 @@
 
 import api, { route } from '@forge/api';
 import Resolver from '@forge/resolver';
-import { triageIssue, adfToText } from './triage';
+import { triageIssue, adfToText, normaliseIssueId } from './triage';
 import { fetchTriageContext, fetchAssigneeWorkload, fetchGoalUpdates, userAriFromAccountId } from './twg';
 import { SAMPLE_ISSUE, SAMPLE_CONTEXT } from './sample-issue';
 
@@ -78,9 +78,8 @@ function toIssueShape(jiraIssue) {
  * A non-OK response throws instead of returning an error body: without
  * this check, toIssueShape would silently map a 404/403 error body to
  * an all-empty issue and runTriage would return a plausible-looking
- * but wrong triage for it. The throw surfaces in the panel as
- * INVOKE_FAILED ("Could not load the triage context. Please try
- * again.") and in `forge logs` with the HTTP status.
+ * but wrong triage for it. runTriage catches the throw, logs the HTTP
+ * status to `forge logs`, and returns JIRA_READ_FAILED cleanly.
  */
 async function fetchIssueLive(apiClient, issueId) {
   const response = await apiClient.requestJira(
@@ -112,12 +111,24 @@ async function fetchIssueLive(apiClient, issueId) {
  */
 async function runTriage(input, cloudId) {
   const inlineIssue = (input && input.issue) || null;
-  const issueId = (input && input.issueId) || (inlineIssue && inlineIssue.key) || null;
+  const issueId = normaliseIssueId(
+    (input && input.issueId) || (inlineIssue && inlineIssue.key) || null
+  );
 
   if (inlineIssue) {
     const context = await fetchTriageContext(api.asUser(), inlineIssue, cloudId);
     const triage = triageIssue(inlineIssue, context);
     return { ok: true, live: false, issue: inlineIssue, context, triage };
+  }
+
+  if (!issueId) {
+    return {
+      ok: false,
+      live: false,
+      error: 'MISSING_ISSUE_ID',
+      message:
+        'No Jira issue key or ID was supplied. Pass an issue key (e.g. KAN-1) or numeric issue ID.',
+    };
   }
 
   if (!JIRA_LIVE) {
@@ -131,7 +142,19 @@ async function runTriage(input, cloudId) {
   }
 
   // ---- Live path (phase 2, step 1 — JIRA_LIVE is true) ----
-  const jiraIssue = await fetchIssueLive(api.asUser(), issueId);
+  let jiraIssue;
+  try {
+    jiraIssue = await fetchIssueLive(api.asUser(), issueId);
+  } catch (error) {
+    console.error(`[triage-context] ${String((error && error.message) || error)}`);
+    return {
+      ok: false,
+      live: true,
+      error: 'JIRA_READ_FAILED',
+      issueId,
+      message: `Could not read Jira issue ${issueId}. Check that the issue exists and you have permission to view it.`,
+    };
+  }
   const issue = toIssueShape(jiraIssue);
   const context = await fetchTriageContext(api.asUser(), issue, cloudId);
   const triage = triageIssue(issue, context);

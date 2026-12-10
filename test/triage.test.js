@@ -8,7 +8,7 @@
  */
 
 const assert = require('assert');
-const { triageIssue, adfToText } = require('../src/triage');
+const { triageIssue, adfToText, normaliseIssueId } = require('../src/triage');
 const twg = require('../src/twg');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -25,14 +25,19 @@ function test(name, fn) {
   }
 }
 
-async function asyncTest(name, fn) {
-  try {
-    await fn();
-    console.log(`ok - ${name}`);
-  } catch (error) {
-    console.error(`FAIL - ${name}: ${error.message}`);
-    process.exitCode = 1;
-  }
+const pendingAsync = [];
+function asyncTest(name, fn) {
+  pendingAsync.push(
+    (async () => {
+      try {
+        await fn();
+        console.log(`ok - ${name}`);
+      } catch (error) {
+        console.error(`FAIL - ${name}: ${error.message}`);
+        process.exitCode = 1;
+      }
+    })()
+  );
 }
 
 const TEAM = [
@@ -194,6 +199,8 @@ test('done issue keeps its priority', () => {
   assert.strictEqual(result.recommendedPriority, 'Medium');
   assert.strictEqual(result.priorityChanged, false);
   assert.ok(result.priorityReasons[0].includes('Done'));
+  assert.strictEqual(result.nextSteps.length, 1);
+  assert.ok(result.nextSteps[0].text.includes('already Done'));
 });
 
 // 6. Word boundaries: "download" must not trigger on "down".
@@ -614,11 +621,15 @@ test('closed issue keeps its priority and gets no stale signal', () => {
     },
     NOW
   );
-  assert.strictEqual(result.score, 4); // no-goal + bug + urgency; no stale
+  assert.strictEqual(result.score, 3); // bug + urgency only; no-goal and stale suppressed on Done
   assert.strictEqual(result.recommendedPriority, 'Medium');
   assert.strictEqual(result.priorityChanged, false);
+  assert.ok(!result.signals.some((signal) => signal.id === 'no-goal-link'));
   assert.ok(!result.signals.some((signal) => signal.id === 'stale'));
   assert.ok(result.priorityReasons[0].includes('Done'));
+  assert.strictEqual(result.assignee.action, 'keep');
+  assert.strictEqual(result.nextSteps.length, 1);
+  assert.ok(result.nextSteps[0].text.includes('already Done'));
 });
 
 // 19. Tier B: a Resolved issue with statusCategory "done" (the live
@@ -647,9 +658,10 @@ test('resolved issue with done category keeps its priority', () => {
     },
     NOW
   );
-  assert.strictEqual(result.score, 4);
+  assert.strictEqual(result.score, 3);
   assert.strictEqual(result.recommendedPriority, 'Medium');
   assert.strictEqual(result.priorityChanged, false);
+  assert.ok(!result.signals.some((signal) => signal.id === 'no-goal-link'));
   assert.ok(!result.signals.some((signal) => signal.id === 'stale'));
 });
 
@@ -716,10 +728,10 @@ test('real data loss still triggers the urgency signal', () => {
   assert.ok(plural.signals.some((signal) => signal.id === 'urgency-keywords'));
 });
 
-// 22. Tier B: unknown priority names normalise to Medium (no index
-//     corruption from custom Jira priorities).
-test('unknown priority names normalise to Medium', () => {
-  for (const priority of ['Blocker', 'P0', 'Critical', 'Minor', 'Trivial']) {
+// 22. Custom Jira priority names preserve their real label and map onto
+//     rank aliases so Blocker/Critical/P0 are never downgraded to High.
+test('custom priority names preserve raw label and respect alias ranks', () => {
+  for (const priority of ['Blocker', 'P0', 'Critical', 'Major', 'P1', 'Minor', 'Trivial', 'CustomTier']) {
     const result = triageIssue(
       {
         key: 'TRIAGE-26',
@@ -742,10 +754,36 @@ test('unknown priority names normalise to Medium', () => {
       },
       NOW
     );
-    assert.strictEqual(result.currentPriority, 'Medium');
-    assert.strictEqual(result.recommendedPriority, 'Medium');
+    assert.strictEqual(result.currentPriority, priority);
+    assert.strictEqual(result.recommendedPriority, priority);
     assert.strictEqual(result.priorityChanged, false);
   }
+  // Score 2 (floor High): Blocker/Critical/P0 (rank 4) must NOT downgrade
+  // to High, whereas Minor (rank 1) and CustomTier (fallback rank 2) escalate.
+  const scoreTwoIssue = (priority) => triageIssue(
+    {
+      key: 'TRIAGE-26B',
+      summary: 'Review the onboarding copy',
+      description: '',
+      issueType: 'Task',
+      status: 'To Do',
+      priority,
+      assignee: { accountId: 'ben', displayName: 'Ben' },
+      updated: daysAgo(10),
+      created: daysAgo(20),
+    },
+    { goals: [], comments: [], pullRequests: [], deployments: [], assigneeWorkload: { activeCount: 2 }, teamWorkloads: TEAM },
+    NOW
+  );
+  for (const top of ['Blocker', 'P0', 'Critical']) {
+    const res = scoreTwoIssue(top);
+    assert.strictEqual(res.recommendedPriority, top);
+    assert.strictEqual(res.priorityChanged, false);
+  }
+  const minorRes = scoreTwoIssue('Minor');
+  assert.strictEqual(minorRes.currentPriority, 'Minor');
+  assert.strictEqual(minorRes.recommendedPriority, 'High');
+  assert.strictEqual(minorRes.priorityChanged, true);
 });
 
 // 23. Tier B: adfToText flattens ADF to plain text, null-safe.
@@ -923,9 +961,127 @@ asyncTest('twg team lookup runs when assignee overloaded', async () => {
   assert.strictEqual(result.assignee.accountId, 'u1');
 });
 
+// 26. Inflected urgency keywords ("crashes", "outages", "breaches",
+//     "blocker") and split-node ADF "data" + " loss" match cleanly.
+test('inflected urgency keywords and split ADF data loss trigger urgency', () => {
+  const ctx = { goals: [{ id: 'g-1' }], comments: [], pullRequests: [], deployments: [], assigneeWorkload: { activeCount: 1 }, teamWorkloads: [] };
+  for (const summary of [
+    'Checkout crashes on submit',
+    'Regional outages reported',
+    'Token breaches detected',
+    'Release blocker in auth flow',
+    adfToText({ type: 'doc', version: 1, content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Silent data' }, { type: 'text', text: ' loss on save' }] }] }),
+  ]) {
+    const res = triageIssue(
+      { key: 'TRIAGE-27', summary, description: '', issueType: 'Task', status: 'In Progress', priority: 'Low', assignee: { accountId: 'ben', displayName: 'Ben' }, updated: daysAgo(1), created: daysAgo(2) },
+      ctx,
+      NOW
+    );
+    assert.ok(res.signals.some((s) => s.id === 'urgency-keywords'), `expected match for: ${summary}`);
+  }
+  const clean = triageIssue(
+    { key: 'TRIAGE-27B', summary: 'Add a text block to dropdown markdown', description: '', issueType: 'Task', status: 'In Progress', priority: 'Low', assignee: { accountId: 'ben', displayName: 'Ben' }, updated: daysAgo(1), created: daysAgo(2) },
+    ctx,
+    NOW
+  );
+  assert.ok(!clean.signals.some((s) => s.id === 'urgency-keywords'));
+});
+
+// 27. Closed unassigned or overloaded issues do not emit assign/reassign
+//     recommendations or awaiting-deploy/overloaded signals.
+test('closed unassigned or overloaded issue suppresses active follow-ups', () => {
+  const unassignedDone = triageIssue(
+    { key: 'TRIAGE-28A', summary: 'Ship docs', description: '', issueType: 'Task', status: 'Closed', statusCategory: 'done', priority: 'Medium', assignee: null, updated: daysAgo(15), created: daysAgo(20) },
+    { goals: [], comments: [], pullRequests: [{ state: 'OPEN' }], deployments: [], assigneeWorkload: null, teamWorkloads: TEAM },
+    NOW
+  );
+  assert.strictEqual(unassignedDone.assignee.action, 'keep');
+  assert.strictEqual(unassignedDone.signals.length, 0);
+  assert.strictEqual(unassignedDone.nextSteps.length, 1);
+  assert.ok(unassignedDone.nextSteps[0].text.includes('already Done'));
+});
+
+// 28. normaliseIssueId extracts keys/IDs from ARIs and Jira URLs.
+test('normaliseIssueId handles keys, numeric IDs, ARIs and Jira URLs', () => {
+  assert.strictEqual(normaliseIssueId('KAN-1'), 'KAN-1');
+  assert.strictEqual(normaliseIssueId('  10000  '), '10000');
+  assert.strictEqual(normaliseIssueId(10042), '10042');
+  assert.strictEqual(normaliseIssueId('ari:cloud:jira:cloud-123:issue/10099'), '10099');
+  assert.strictEqual(normaliseIssueId('https://demo.atlassian.net/browse/clsd-2?focusedCommentId=1'), 'CLSD-2');
+  assert.strictEqual(normaliseIssueId('https://demo.atlassian.net/jira/software/projects/KAN/boards/1?selectedIssue=kan-7'), 'KAN-7');
+  assert.strictEqual(normaliseIssueId('   '), null);
+  assert.strictEqual(normaliseIssueId(null), null);
+});
+
+// 29. A pull request with null status is not invented as open.
+test('null pull request status does not trigger awaiting-deploy', () => {
+  const res = triageIssue(
+    { key: 'TRIAGE-29', summary: 'Refactor helper', description: '', issueType: 'Task', status: 'In Progress', priority: 'Medium', assignee: { accountId: 'ben', displayName: 'Ben' }, updated: daysAgo(1), created: daysAgo(2) },
+    { goals: [{ id: 'g-1' }], comments: [], pullRequests: [{ id: 'pr-null', state: null }], deployments: [], assigneeWorkload: { activeCount: 1 }, teamWorkloads: [] },
+    NOW
+  );
+  assert.ok(!res.signals.some((s) => s.id === 'awaiting-deploy'));
+});
+
+// 30. Overlapping teams deduplicate teammates and skip re-querying the assignee.
+asyncTest('twg team fan-out deduplicates overlapping teams and excludes assignee', async () => {
+  const assignedCalls = [];
+  const client = fakeTwgClient((op, vars) => {
+    switch (op) {
+      case 'triage_echo':
+        return { data: { echo: 'Hello World!' } };
+      case 'triage_workItemGoals':
+        return { data: { jiraWorkItemGoals: connection([{ id: 'g-1', name: 'Ship v2' }]) } };
+      case 'triage_workItemComments':
+        return { data: { jiraWorkItemComments: connection([]) } };
+      case 'triage_linkedPullRequests':
+        return { data: { jiraWorkItemLinkedExternalPullRequests: connection([]) } };
+      case 'triage_linkedDeployments':
+        return { data: { jiraWorkItemLinkedExternalDeployments: connection([]) } };
+      case 'triage_assignedWork':
+        assignedCalls.push(vars.userId);
+        if (vars.userId === 'ari:cloud:identity::user/u-assignee') {
+          return { data: { atlassianUserAssignedJiraWorkItems: connection(
+            ['1', '2', '3', '4', '5', '6'].map((n) => ({ id: `i-${n}`, key: `KAN-${n}`, status: { name: 'To Do' } }))
+          ) } };
+        }
+        return { data: { atlassianUserAssignedJiraWorkItems: connection([{ id: 'i-9', key: 'KAN-9', status: { name: 'To Do' } }]) } };
+      case 'triage_userTeams':
+        return { data: { atlassianUserInTeams: connection([
+          { id: 'ari:cloud:identity::team/t-1', displayName: 'Squad A' },
+          { id: 'ari:cloud:identity::team/t-2', displayName: 'Squad B' },
+        ]) } };
+      case 'triage_teamMembers':
+        return { data: { atlassianTeamMembers: connection([
+          { id: 'ari:cloud:identity::user/u-assignee', accountId: 'u-assignee', name: 'Assignee' },
+          { id: 'ari:cloud:identity::user/u1', accountId: 'u1', name: 'Uma' },
+        ]) } };
+      default:
+        return { data: {} };
+    }
+  });
+  const issue = {
+    id: '10000',
+    key: 'KAN-30',
+    summary: 'Check fan-out dedup',
+    description: '',
+    issueType: 'Task',
+    status: 'To Do',
+    priority: 'Medium',
+    assignee: { accountId: 'u-assignee', displayName: 'Assignee' },
+    updated: daysAgo(1),
+    created: daysAgo(2),
+  };
+  const context = await twg.fetchTriageContext(client, issue, 'cloud-1');
+  assert.deepStrictEqual(assignedCalls, [
+    'ari:cloud:identity::user/u-assignee',
+    'ari:cloud:identity::user/u1',
+  ]);
+  assert.deepStrictEqual(context.teamWorkloads, [{ accountId: 'u1', displayName: 'Uma', activeCount: 1 }]);
+});
+
 (async () => {
-  // asyncTest calls above already ran; give them a tick to finish.
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  await Promise.all(pendingAsync);
   if (process.exitCode) {
     console.error('Some tests failed.');
   } else {

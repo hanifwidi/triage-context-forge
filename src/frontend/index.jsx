@@ -72,6 +72,7 @@ import React, { useCallback, useEffect, useState, Fragment } from 'react';
 import ForgeReconciler, {
   Button,
   Heading,
+  Link,
   Text,
   useProductContext,
 } from '@forge/react';
@@ -195,7 +196,9 @@ const App = () => {
             <Text>
               Assignee: {triage.assignee.displayName || 'Unassigned'} —{' '}
               {triage.assignee.action === 'keep'
-                ? 'keep the current assignee.'
+                ? triage.assignee.displayName
+                  ? 'keep the current assignee.'
+                  : 'no assignment needed.'
                 : triage.assignee.action === 'assign'
                   ? 'assign to the least loaded team member.'
                   : triage.assignee.action === 'reassign'
@@ -233,7 +236,16 @@ const App = () => {
             ) : (
               triageContext &&
               triageContext.goals.map((goal, index) => (
-                <Text key={`goal-${index}`}>• {goal.name || goal.id}</Text>
+                <Text key={`goal-${index}`}>
+                  •{' '}
+                  {goal.url ? (
+                    <Link href={goal.url} openNewTab>
+                      {goal.name || goal.id}
+                    </Link>
+                  ) : (
+                    goal.name || goal.id
+                  )}
+                </Text>
               ))
             )}
           </Fragment>

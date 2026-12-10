@@ -56,6 +56,8 @@
  *      would leave the panel showing bare ARIs.
  */
 
+const { OVERLOAD_THRESHOLD } = require('./triage');
+
 // TWG_LIVE is true since 9 Dec 2026 and verified live on the dev and
 // demo sites. If the panel shows a Teamwork Graph note, read
 // `forge logs`: every failed query is logged there (failure-only;
@@ -642,7 +644,7 @@ async function fetchTriageContext(apiClient, issue, cloudId) {
     // so the common case drops from ~22 GraphQL calls to ~6 with an
     // identical triage output. When the workload could not be read or
     // is over the limit, the lookup runs as before (conservative).
-    const assigneeWithinLimit = workloadRes.ok && workloadRes.activeCount <= 5;
+    const assigneeWithinLimit = workloadRes.ok && workloadRes.activeCount <= OVERLOAD_THRESHOLD;
     if (!assigneeWithinLimit) {
       try {
         const teamsRes = await runTwgQuery(apiClient, buildUserTeamsQuery(assigneeAri));
@@ -654,9 +656,18 @@ async function fetchTriageContext(apiClient, issue, cloudId) {
           const members = membersByTeam.flatMap((teamRes) => (
             teamRes.ok ? nodesFrom(teamRes.data, 'atlassianTeamMembers', mapMember) : []
           ));
+          const seenAccountIds = new Set(
+            issue.assignee && issue.assignee.accountId ? [issue.assignee.accountId] : []
+          );
+          const uniqueMembers = members.filter((member) => {
+            if (!member.accountId || seenAccountIds.has(member.accountId)) {
+              return false;
+            }
+            seenAccountIds.add(member.accountId);
+            return true;
+          });
           const memberWorkloads = await Promise.all(
-            members
-              .filter((member) => member.accountId)
+            uniqueMembers
               .slice(0, 12)
               .map(async (member) => {
                 const memberWorkloadRes = await fetchAssigneeWorkload(apiClient, userAriFromAccountId(member.accountId));
