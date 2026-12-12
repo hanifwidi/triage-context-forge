@@ -402,6 +402,29 @@ function nodesFrom(data, field, mapper) {
   return edges.map((edge) => edge && edge.node).filter(Boolean).map(mapper);
 }
 
+// B01: a connection is only readable when the field is present and
+// carries an edges array. A missing/null field or a non-array edges
+// value is a malformed read — it must surface as an error with
+// state `unknown`, never as an empty (absent) result. A well-formed
+// connection with zero edges is `unknown` too on a live read: a
+// missing Graph scope silently omits rows (gotcha #4), so zero rows
+// cannot confirm absence. Only returned rows prove `present`.
+function connectionInfo(data, field, mapper) {
+  const connection = data && data[field];
+  if (!connection || !Array.isArray(connection.edges)) {
+    return { wellFormed: false, nodes: [], state: 'unknown' };
+  }
+  const nodes = connection.edges
+    .map((edge) => edge && edge.node)
+    .filter(Boolean)
+    .map(mapper);
+  return {
+    wellFormed: true,
+    nodes,
+    state: nodes.length > 0 ? 'present' : 'unknown',
+  };
+}
+
 // ---- Transport -------------------------------------------------------
 // One GraphQL call as the user, with up to 2 retries on transient
 // errors. Answers { ok, data, error } and never throws. A call counts
@@ -444,7 +467,19 @@ function skippedSources() {
   };
 }
 
-function emptyContext(live, note, sources) {
+// B01 tri-state evidence: nothing was read, so every source is
+// `unknown` and triage.js applies no graph-dependent penalty.
+function unknownStates() {
+  return {
+    goals: 'unknown',
+    comments: 'unknown',
+    pullRequests: 'unknown',
+    deployments: 'unknown',
+    workload: 'unknown',
+  };
+}
+
+function emptyContext(live, note, sources, states) {
   return {
     live,
     goals: [],
@@ -455,23 +490,34 @@ function emptyContext(live, note, sources) {
     teamWorkloads: [],
     note,
     sources,
+    states: states || unknownStates(),
   };
 }
 
 // Fetch a user's assigned work items from Teamwork Graph and return their
 // real active (open) work items. Never throws and never invents a count:
 // on failure it returns ok: false with activeCount null and items [].
+// B01: a well-formed EMPTY connection is unverified (a missing scope
+// looks identical), so it also returns activeCount null with state
+// `unknown` instead of claiming 0. Rows returned — even all Done —
+// prove the read works, so an open count of 0 is then verified.
 async function fetchAssigneeWorkload(apiClient, userAri) {
   if (!apiClient || !userAri) {
-    return { ok: false, activeCount: null, items: [], error: 'MISSING_USER_ARI' };
+    return { ok: false, state: 'unknown', activeCount: null, items: [], error: 'MISSING_USER_ARI' };
   }
   const res = await runTwgQuery(apiClient, buildUserAssignedWorkItemsQuery(userAri));
   if (!res.ok) {
-    return { ok: false, activeCount: null, items: [], error: res.error };
+    return { ok: false, state: 'unknown', activeCount: null, items: [], error: res.error };
   }
-  const items = nodesFrom(res.data, 'atlassianUserAssignedJiraWorkItems', mapWorkItem);
-  const openItems = openWorkItems(items);
-  return { ok: true, activeCount: openItems.length, items: openItems, error: null };
+  const info = connectionInfo(res.data, 'atlassianUserAssignedJiraWorkItems', mapWorkItem);
+  if (!info.wellFormed) {
+    return { ok: false, state: 'unknown', activeCount: null, items: [], error: 'MALFORMED_WORKLOAD_CONNECTION' };
+  }
+  if (info.nodes.length === 0) {
+    return { ok: false, state: 'unknown', activeCount: null, items: [], error: 'UNVERIFIED_EMPTY_WORKLOAD' };
+  }
+  const openItems = openWorkItems(info.nodes);
+  return { ok: true, state: 'present', activeCount: openItems.length, items: openItems, error: null };
 }
 
 // Fetch the updates for a goal from Teamwork Graph. Never throws and never
@@ -482,10 +528,19 @@ async function fetchGoalUpdates(apiClient, goalAri) {
   }
   const res = await runTwgQuery(apiClient, buildGoalUpdatesQuery(goalAri));
   if (!res.ok) {
-    return { ok: false, updates: [], latest: null, error: res.error };
+    return { ok: false, state: 'unknown', updates: [], latest: null, error: res.error };
   }
-  const updates = nodesFrom(res.data, 'atlassianGoalUpdates', mapGoalUpdate);
-  return { ok: true, updates, latest: latestGoalUpdate(updates), error: null };
+  const info = connectionInfo(res.data, 'atlassianGoalUpdates', mapGoalUpdate);
+  if (!info.wellFormed) {
+    return { ok: false, state: 'unknown', updates: [], latest: null, error: 'MALFORMED_GOAL_UPDATES_CONNECTION' };
+  }
+  return {
+    ok: true,
+    state: info.state,
+    updates: info.nodes,
+    latest: latestGoalUpdate(info.nodes),
+    error: null,
+  };
 }
 
 // Pick the most recent goal update by createdAt; fall back to the first
@@ -597,33 +652,63 @@ async function fetchTriageContext(apiClient, issue, cloudId) {
     runTwgQuery(apiClient, buildLinkedDeploymentsQuery(issueAri)),
   ]);
 
-  const sources = {
-    goals: goalsRes.ok ? 'ok' : 'error',
-    comments: commentsRes.ok ? 'ok' : 'error',
-    pullRequests: prsRes.ok ? 'ok' : 'error',
-    deployments: depsRes.ok ? 'ok' : 'error',
-    workload: 'skipped',
-  };
+  // B01: derive the tri-state per source. A malformed connection
+  // (field missing / edges not an array) is an error, not an empty
+  // result. A well-formed zero-row connection is `unknown`
+  // (unverified), never confirmed absence.
+  const sourceReads = [
+    ['goals', goalsRes, 'jiraWorkItemGoals', mapGoal],
+    ['comments', commentsRes, 'jiraWorkItemComments', mapComment],
+    ['pullRequests', prsRes, 'jiraWorkItemLinkedExternalPullRequests', mapPullRequest],
+    ['deployments', depsRes, 'jiraWorkItemLinkedExternalDeployments', mapDeployment],
+  ];
+  const sources = { workload: 'skipped' };
+  const states = { workload: 'unknown' };
+  const lists = {};
   const failedNames = [];
-  for (const [name, res] of [['goals', goalsRes], ['comments', commentsRes], ['pullRequests', prsRes], ['deployments', depsRes]]) {
+  const unverifiedNames = [];
+  for (const [name, res, field, mapper] of sourceReads) {
     if (!res.ok) {
       console.error(`[triage-context] Teamwork Graph ${name} query failed: ${res.error}`);
+      sources[name] = 'error';
+      states[name] = 'unknown';
+      lists[name] = [];
       failedNames.push(name);
+      continue;
     }
+    const info = connectionInfo(res.data, field, mapper);
+    if (!info.wellFormed) {
+      console.error(`[triage-context] Teamwork Graph ${name} connection malformed`);
+      sources[name] = 'error';
+      states[name] = 'unknown';
+      lists[name] = [];
+      failedNames.push(name);
+      continue;
+    }
+    sources[name] = 'ok';
+    states[name] = info.state;
+    lists[name] = info.nodes;
+    if (info.state === 'unknown') unverifiedNames.push(name);
   }
 
-  const goals = goalsRes.ok ? nodesFrom(goalsRes.data, 'jiraWorkItemGoals', mapGoal) : [];
-  const comments = commentsRes.ok ? nodesFrom(commentsRes.data, 'jiraWorkItemComments', mapComment) : [];
-  const pullRequests = prsRes.ok ? nodesFrom(prsRes.data, 'jiraWorkItemLinkedExternalPullRequests', mapPullRequest) : [];
-  const deployments = depsRes.ok ? nodesFrom(depsRes.data, 'jiraWorkItemLinkedExternalDeployments', mapDeployment) : [];
+  const goals = lists.goals;
+  const comments = lists.comments;
+  const pullRequests = lists.pullRequests;
+  const deployments = lists.deployments;
 
   let assigneeWorkload = null;
   let teamWorkloads = [];
   if (assigneeAri) {
     const workloadRes = await fetchAssigneeWorkload(apiClient, assigneeAri);
+    states.workload = workloadRes.state || 'unknown';
     if (workloadRes.ok) {
       sources.workload = 'ok';
       assigneeWorkload = { activeCount: workloadRes.activeCount };
+    } else if (workloadRes.error === 'UNVERIFIED_EMPTY_WORKLOAD') {
+      // The read ran but returned no rows: unverified, not a
+      // failure and not a verified zero (B01).
+      sources.workload = 'ok';
+      unverifiedNames.push('workload');
     } else {
       sources.workload = 'error';
       console.error(`[triage-context] Teamwork Graph assigned-work query failed: ${workloadRes.error}`);
@@ -683,10 +768,20 @@ async function fetchTriageContext(apiClient, issue, cloudId) {
     }
   }
 
-  const note = failedNames.length === 0
-    ? null
-    : `Teamwork Graph could not be read for: ${failedNames.join(', ')}. ` +
-      'Recommendations use Jira data only and may be incomplete.';
+  const noteParts = [];
+  if (failedNames.length > 0) {
+    noteParts.push(
+      `Teamwork Graph could not be read for: ${failedNames.join(', ')}. ` +
+        'Recommendations use Jira data only and may be incomplete.'
+    );
+  }
+  if (unverifiedNames.length > 0) {
+    noteParts.push(
+      `Teamwork Graph returned no rows for: ${unverifiedNames.join(', ')}. ` +
+        'That absence could not be verified (a missing Graph scope looks the same), so no penalty was applied for it.'
+    );
+  }
+  const note = noteParts.length === 0 ? null : noteParts.join(' ');
 
   return {
     live: true,
@@ -698,6 +793,7 @@ async function fetchTriageContext(apiClient, issue, cloudId) {
     teamWorkloads,
     note,
     sources,
+    states,
   };
 }
 
@@ -717,6 +813,8 @@ module.exports = {
   buildUserTeamsQuery,
   buildTeamMembersQuery,
   userAriFromAccountId,
+  connectionInfo,
+  unknownStates,
   fetchTriageContext,
   fetchAssigneeWorkload,
   fetchGoalUpdates,

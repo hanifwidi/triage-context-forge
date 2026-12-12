@@ -387,8 +387,12 @@ asyncTest('twg live path maps real graph shapes', async () => {
   };
   const context = await twg.fetchTriageContext(client, issue, 'cloud-1');
   assert.strictEqual(context.live, true);
-  assert.strictEqual(context.note, null);
+  // B01: deployments returned zero rows on a live read, so the
+  // absence is unverified and the note says so.
+  assert.ok(context.note.includes('deployments'));
+  assert.ok(context.note.includes('could not be verified'));
   assert.deepStrictEqual(context.sources, { goals: 'ok', comments: 'ok', pullRequests: 'ok', deployments: 'ok', workload: 'ok' });
+  assert.deepStrictEqual(context.states, { goals: 'present', comments: 'present', pullRequests: 'present', deployments: 'unknown', workload: 'present' });
   assert.strictEqual(context.goals[0].name, 'Ship v2');
   assert.strictEqual(context.goals[0].url, 'https://kuilxhaia.atlassian.net/goals/G-1');
   assert.strictEqual(context.comments[0].content, 'Decided: use approach X.');
@@ -403,12 +407,15 @@ asyncTest('twg live path maps real graph shapes', async () => {
   // (Before Tier B this returned Uma/Vic with real counts.)
   assert.deepStrictEqual(context.teamWorkloads, []);
   // Triage on the live context: goal linked, recent activity, one
-  // OPEN PR with no deployment -> awaiting-deploy only; High stands.
+  // OPEN PR but deployments are unverified-empty (B01), so
+  // awaiting-deploy does NOT fire and no penalty is applied.
   const result = triageIssue(issue, context, NOW);
-  assert.strictEqual(result.score, 1);
+  assert.strictEqual(result.score, 0);
   assert.strictEqual(result.recommendedPriority, 'High');
   assert.strictEqual(result.priorityChanged, false);
-  assert.ok(result.signals.some((signal) => signal.id === 'awaiting-deploy'));
+  assert.ok(!result.signals.some((signal) => signal.id === 'awaiting-deploy'));
+  assert.strictEqual(result.contextStates.deployments, 'unknown');
+  assert.ok(result.uncertainties.some((text) => text.includes('deployments')));
   assert.strictEqual(result.assignee.action, 'keep');
 });
 
@@ -621,11 +628,12 @@ test('closed issue keeps its priority and gets no stale signal', () => {
     },
     NOW
   );
-  assert.strictEqual(result.score, 3); // bug + urgency only; no-goal and stale suppressed on Done
+  // B01: a Done issue carries NO risk signals at all — bug and
+  // urgency add neither score nor signals once work is complete.
+  assert.strictEqual(result.score, 0);
+  assert.strictEqual(result.signals.length, 0);
   assert.strictEqual(result.recommendedPriority, 'Medium');
   assert.strictEqual(result.priorityChanged, false);
-  assert.ok(!result.signals.some((signal) => signal.id === 'no-goal-link'));
-  assert.ok(!result.signals.some((signal) => signal.id === 'stale'));
   assert.ok(result.priorityReasons[0].includes('Done'));
   assert.strictEqual(result.assignee.action, 'keep');
   assert.strictEqual(result.nextSteps.length, 1);
@@ -658,11 +666,10 @@ test('resolved issue with done category keeps its priority', () => {
     },
     NOW
   );
-  assert.strictEqual(result.score, 3);
+  assert.strictEqual(result.score, 0); // B01: Done carries no risk signals
+  assert.strictEqual(result.signals.length, 0);
   assert.strictEqual(result.recommendedPriority, 'Medium');
   assert.strictEqual(result.priorityChanged, false);
-  assert.ok(!result.signals.some((signal) => signal.id === 'no-goal-link'));
-  assert.ok(!result.signals.some((signal) => signal.id === 'stale'));
 });
 
 // 20. Tier B: "metadata loss" must not trigger on "data loss".
@@ -1078,6 +1085,205 @@ asyncTest('twg team fan-out deduplicates overlapping teams and excludes assignee
     'ari:cloud:identity::user/u1',
   ]);
   assert.deepStrictEqual(context.teamWorkloads, [{ accountId: 'u1', displayName: 'Uma', activeCount: 1 }]);
+});
+
+// ---- B01 tri-state regression tests (12 Dec 2026, Astra spec) ----
+
+const B01_ISSUE = {
+  key: 'KAN-77',
+  summary: 'Review the onboarding copy',
+  description: '',
+  issueType: 'Task',
+  status: 'To Do',
+  priority: 'Low',
+  assignee: { accountId: 'ben', displayName: 'Ben' },
+  updated: daysAgo(1),
+  created: daysAgo(2),
+};
+
+// B01-1. A skipped Graph read (no client/cloudId/issue id) applies
+// no penalty: missing Graph context must not raise Low -> Medium.
+asyncTest('B01 skipped graph read applies no penalty', async () => {
+  const context = await twg.fetchTriageContext(null, { id: '10000' }, 'cloud-1');
+  assert.strictEqual(context.states.goals, 'unknown');
+  const result = triageIssue(B01_ISSUE, context, NOW);
+  assert.strictEqual(result.score, 0);
+  assert.strictEqual(result.recommendedPriority, 'Low');
+  assert.ok(!result.signals.some((signal) => signal.id === 'no-goal-link'));
+});
+
+// B01-2. Live ok-but-empty goals + open PR + empty deployments:
+// neither no-goal nor awaiting-deploy may fire (unverified empty).
+test('B01 live empty graph results apply no penalty', () => {
+  const result = triageIssue(
+    B01_ISSUE,
+    {
+      live: true,
+      goals: [],
+      comments: [],
+      pullRequests: [{ id: 'pr-1', state: 'OPEN' }],
+      deployments: [],
+      assigneeWorkload: { activeCount: 2 },
+      teamWorkloads: TEAM,
+      sources: { goals: 'ok', comments: 'ok', pullRequests: 'ok', deployments: 'ok', workload: 'ok' },
+      states: { goals: 'unknown', comments: 'unknown', pullRequests: 'present', deployments: 'unknown', workload: 'present' },
+    },
+    NOW
+  );
+  assert.strictEqual(result.score, 0);
+  assert.strictEqual(result.recommendedPriority, 'Low');
+  assert.ok(!result.signals.some((signal) => signal.id === 'no-goal-link'));
+  assert.ok(!result.signals.some((signal) => signal.id === 'awaiting-deploy'));
+  assert.ok(result.uncertainties.length >= 2);
+});
+
+// B01-3. Confirmed absence still penalises: with explicit
+// confirmed_absent states both graph signals fire as before.
+test('B01 confirmed absent still applies graph penalties', () => {
+  const result = triageIssue(
+    B01_ISSUE,
+    {
+      live: true,
+      goals: [],
+      comments: [],
+      pullRequests: [{ id: 'pr-1', state: 'OPEN' }],
+      deployments: [],
+      assigneeWorkload: { activeCount: 2 },
+      teamWorkloads: TEAM,
+      states: { goals: 'confirmed_absent', comments: 'confirmed_absent', pullRequests: 'present', deployments: 'confirmed_absent', workload: 'present' },
+    },
+    NOW
+  );
+  assert.strictEqual(result.score, 2);
+  assert.strictEqual(result.recommendedPriority, 'High');
+  assert.ok(result.signals.some((signal) => signal.id === 'no-goal-link'));
+  assert.ok(result.signals.some((signal) => signal.id === 'awaiting-deploy'));
+});
+
+// B01-4. A malformed connection (field missing) is an error with
+// state unknown, never an empty result.
+asyncTest('B01 malformed graph connection is an error, not empty', async () => {
+  const client = fakeTwgClient((op) => {
+    if (op === 'triage_echo') return { data: { echo: 'Hello World!' } };
+    if (op === 'triage_workItemGoals') return { data: {} }; // field missing
+    const field = {
+      triage_workItemComments: 'jiraWorkItemComments',
+      triage_linkedPullRequests: 'jiraWorkItemLinkedExternalPullRequests',
+      triage_linkedDeployments: 'jiraWorkItemLinkedExternalDeployments',
+    }[op];
+    return { data: { [field]: connection([]) } };
+  });
+  const context = await twg.fetchTriageContext(client, { id: '10000', key: 'KAN-77' }, 'cloud-1');
+  assert.strictEqual(context.sources.goals, 'error');
+  assert.strictEqual(context.states.goals, 'unknown');
+  const result = triageIssue(B01_ISSUE, context, NOW);
+  assert.ok(!result.signals.some((signal) => signal.id === 'no-goal-link'));
+});
+
+// B01-5. Unknown workloads are never recommended: unassigned with
+// only-unknown teammates asks the lead; an overloaded assignee with
+// unknown/heavier teammates gets no reassign suggestion.
+test('B01 unknown or heavier workloads are never recommended', () => {
+  const unknownTeam = [
+    { accountId: 'u1', displayName: 'Uma', activeCount: null },
+    { accountId: 'u2', displayName: 'Vic', activeCount: null },
+  ];
+  const unassigned = triageIssue(
+    { ...B01_ISSUE, assignee: null },
+    { goals: [{ id: 'g-1' }], comments: [], pullRequests: [], deployments: [], assigneeWorkload: null, teamWorkloads: unknownTeam },
+    NOW
+  );
+  assert.strictEqual(unassigned.assignee.action, 'ask-lead');
+
+  const overloaded = triageIssue(
+    { ...B01_ISSUE, assignee: { accountId: 'anna', displayName: 'Anna' } },
+    {
+      goals: [{ id: 'g-1' }],
+      comments: [],
+      pullRequests: [],
+      deployments: [],
+      assigneeWorkload: { activeCount: 7 },
+      teamWorkloads: [
+        { accountId: 'u1', displayName: 'Uma', activeCount: null },
+        { accountId: 'u2', displayName: 'Vic', activeCount: 9 },
+        { accountId: 'u3', displayName: 'Wes', activeCount: 7 },
+      ],
+    },
+    NOW
+  );
+  assert.strictEqual(overloaded.assignee.action, 'keep');
+
+  const lighter = triageIssue(
+    { ...B01_ISSUE, assignee: { accountId: 'anna', displayName: 'Anna' } },
+    {
+      goals: [{ id: 'g-1' }],
+      comments: [],
+      pullRequests: [],
+      deployments: [],
+      assigneeWorkload: { activeCount: 7 },
+      teamWorkloads: [
+        { accountId: 'u1', displayName: 'Uma', activeCount: null },
+        { accountId: 'u2', displayName: 'Vic', activeCount: 3 },
+      ],
+    },
+    NOW
+  );
+  assert.strictEqual(lighter.assignee.action, 'reassign');
+  assert.strictEqual(lighter.assignee.accountId, 'u2');
+});
+
+// B01-6. Workload evidence: an empty live connection is unverified
+// (null), while rows that are all Done verify a real zero.
+asyncTest('B01 empty workload is null, all-done rows verify zero', async () => {
+  const emptyClient = fakeTwgClient(() => ({
+    data: { atlassianUserAssignedJiraWorkItems: connection([]) },
+  }));
+  const empty = await twg.fetchAssigneeWorkload(emptyClient, 'ari:cloud:identity::user/u1');
+  assert.strictEqual(empty.ok, false);
+  assert.strictEqual(empty.state, 'unknown');
+  assert.strictEqual(empty.activeCount, null);
+
+  const doneClient = fakeTwgClient(() => ({
+    data: {
+      atlassianUserAssignedJiraWorkItems: connection([
+        { id: 'w1', key: 'KAN-1', status: { name: 'Done' } },
+        { id: 'w2', key: 'KAN-2', status: { name: 'Resolved' } },
+      ]),
+    },
+  }));
+  const done = await twg.fetchAssigneeWorkload(doneClient, 'ari:cloud:identity::user/u1');
+  assert.strictEqual(done.ok, true);
+  assert.strictEqual(done.state, 'present');
+  assert.strictEqual(done.activeCount, 0);
+});
+
+// B01-7. An escalation never says "No action needed": a bug with
+// urgency keywords escalates Low -> Highest with a raise step, and
+// active signals at an already-covering priority get a review step.
+test('B01 escalation carries an action step', () => {
+  const escalated = triageIssue(
+    {
+      ...B01_ISSUE,
+      summary: 'Checkout crashes on submit',
+      description: 'Crash blocks release.',
+      issueType: 'Bug',
+    },
+    { goals: [{ id: 'g-1' }], comments: [], pullRequests: [], deployments: [], assigneeWorkload: { activeCount: 2 }, teamWorkloads: TEAM },
+    NOW
+  );
+  assert.strictEqual(escalated.recommendedPriority, 'Highest');
+  assert.strictEqual(escalated.priorityChanged, true);
+  assert.ok(escalated.nextSteps.some((step) => step.text.includes('Raise the priority')));
+  assert.ok(!escalated.nextSteps.some((step) => step.text.includes('No action needed')));
+
+  const covered = triageIssue(
+    { ...B01_ISSUE, priority: 'High', updated: daysAgo(10), created: daysAgo(30) },
+    { goals: [{ id: 'g-1' }], comments: [], pullRequests: [], deployments: [], assigneeWorkload: { activeCount: 2 }, teamWorkloads: TEAM },
+    NOW
+  );
+  assert.strictEqual(covered.priorityChanged, false);
+  assert.ok(covered.signals.some((signal) => signal.id === 'stale'));
+  assert.ok(!covered.nextSteps.some((step) => step.text.includes('No action needed')));
 });
 
 (async () => {

@@ -107,19 +107,79 @@ function daysSince(dateString, nowMs) {
   return (nowMs - ms) / (1000 * 60 * 60 * 24);
 }
 
-function leastLoadedMember(teamWorkloads, excludeAccountId) {
+// B01 tri-state for Teamwork Graph evidence. A graph-dependent
+// penalty may fire ONLY on `confirmed_absent`. Rows returned prove
+// `present`. Everything else — a failed read, a skipped read, a
+// malformed connection, or a live read that returned zero rows — is
+// `unknown`: a missing Graph scope silently omits rows (gotcha #4 in
+// twg.js), so an unverified empty list is not proof of absence and
+// must add no points. A context with no sources/states at all (stub
+// or inline contexts asserted by the caller) keeps the legacy
+// reading: an asserted empty list is confirmed_absent.
+const GRAPH_STATES = ['present', 'confirmed_absent', 'unknown'];
+
+function deriveSourceState(ctx, name, rows) {
+  const states = (ctx && ctx.states) || null;
+  const sources = (ctx && ctx.sources) || null;
+  const explicit =
+    states && GRAPH_STATES.includes(states[name])
+      ? states[name]
+      : sources && typeof sources[name] === 'string'
+        ? sources[name]
+        : null;
+  // A failed or skipped read wins over any rows left in the context:
+  // rows from an unread source are not evidence.
+  if (explicit === 'error' || explicit === 'skipped' || explicit === 'unknown') {
+    return 'unknown';
+  }
+  if (Array.isArray(rows) && rows.length > 0) return 'present';
+  if (explicit === 'confirmed_absent') return 'confirmed_absent';
+  if (explicit === 'present') return 'unknown';
+  if (explicit === 'ok') {
+    // A live "ok" with zero rows is unverified: the read ran, but a
+    // missing scope would look exactly like this.
+    return ctx.live === true ? 'unknown' : 'confirmed_absent';
+  }
+  if (explicit !== null) return 'unknown';
+  if (ctx && ctx.live === true) return 'unknown';
+  return 'confirmed_absent';
+}
+
+function deriveWorkloadState(ctx, assigneeWorkload) {
+  const states = (ctx && ctx.states) || null;
+  if (states && GRAPH_STATES.includes(states.workload)) return states.workload;
+  const sources = (ctx && ctx.sources) || null;
+  if (sources && (sources.workload === 'error' || sources.workload === 'skipped')) {
+    return 'unknown';
+  }
+  if (
+    assigneeWorkload &&
+    typeof assigneeWorkload.activeCount === 'number' &&
+    Number.isFinite(assigneeWorkload.activeCount)
+  ) {
+    return 'present';
+  }
+  return 'unknown';
+}
+
+function leastLoadedMember(teamWorkloads, excludeAccountId, currentActiveCount) {
+  // Only a VERIFIED workload may be recommended: an unknown (null)
+  // count is never suggested, and for a reassign the candidate must
+  // be strictly lighter than the current assignee — recommending a
+  // heavier or unverified teammate would be a guess, not triage.
   const candidates = (teamWorkloads || []).filter(
-    (member) => member && member.accountId && member.accountId !== excludeAccountId
+    (member) =>
+      member &&
+      member.accountId &&
+      member.accountId !== excludeAccountId &&
+      typeof member.activeCount === 'number' &&
+      Number.isFinite(member.activeCount) &&
+      member.activeCount >= 0 &&
+      (typeof currentActiveCount !== 'number' ||
+        member.activeCount < currentActiveCount)
   );
   if (candidates.length === 0) return null;
-  // Known workloads first (ascending), unknown (null) last: an
-  // unknown workload must never win by sorting as 0.
-  candidates.sort((a, b) => {
-    if ((a.activeCount === null) !== (b.activeCount === null)) {
-      return a.activeCount === null ? 1 : -1;
-    }
-    return (a.activeCount || 0) - (b.activeCount || 0);
-  });
+  candidates.sort((a, b) => a.activeCount - b.activeCount);
   return candidates[0];
 }
 
@@ -204,14 +264,32 @@ function triageIssue(issue, context, nowMs) {
   const deployments = ctx.deployments || [];
   const teamWorkloads = ctx.teamWorkloads || [];
   const assigneeWorkload = ctx.assigneeWorkload || null;
-  // Per-source read status from twg.js (only present on a LIVE graph
-  // read). A source that ERRORED must not be treated as "no data":
-  // its signals are suppressed below, so a failed read never
-  // masquerades as an absent goal, an absent pull request, or a quiet
-  // issue. When `sources` is absent (stub context, tests, sample
-  // data), everything behaves as before.
-  const sources = ctx.sources || {};
-  const graphFailed = (name) => ctx.live === true && sources[name] === 'error';
+  // B01: per-source tri-state evidence (see deriveSourceState). Only
+  // `confirmed_absent` may trigger a graph-dependent penalty;
+  // `unknown` (error, skipped, malformed, or an unverified live
+  // empty result) adds no points and is surfaced as uncertainty
+  // instead of masquerading as "no goals" / "no deployment".
+  const contextStates = {
+    goals: deriveSourceState(ctx, 'goals', goals),
+    comments: deriveSourceState(ctx, 'comments', comments),
+    pullRequests: deriveSourceState(ctx, 'pullRequests', pullRequests),
+    deployments: deriveSourceState(ctx, 'deployments', deployments),
+    workload: deriveWorkloadState(ctx, assigneeWorkload),
+  };
+  const graphUnknown = (name) => contextStates[name] === 'unknown';
+  const stateLabels = {
+    goals: 'linked goals',
+    comments: 'recent comments',
+    pullRequests: 'linked pull requests',
+    deployments: 'linked deployments',
+    workload: 'assignee workload',
+  };
+  const uncertainties = Object.keys(contextStates)
+    .filter((name) => contextStates[name] === 'unknown')
+    .map(
+      (name) =>
+        `${stateLabels[name]} could not be verified from Teamwork Graph, so no penalty was applied for it.`
+    );
 
   const resolvedPriority = resolvePriority(issue && issue.priority);
   const currentPriority = resolvedPriority.name;
@@ -228,9 +306,10 @@ function triageIssue(issue, context, nowMs) {
   const nextSteps = [];
   let score = 0;
 
-  // Signal: no linked goal. Suppressed when the goals query itself
-  // failed — an unreadable goal list is not proof there is no goal.
-  if (!isDone && goals.length === 0 && !graphFailed('goals')) {
+  // Signal: no linked goal. Fires ONLY on confirmed_absent: an
+  // unreadable, skipped or unverified-empty goal list is not proof
+  // there is no goal (B01).
+  if (!isDone && goals.length === 0 && contextStates.goals === 'confirmed_absent') {
     signals.push({
       id: 'no-goal-link',
       label: 'No linked goal',
@@ -248,7 +327,7 @@ function triageIssue(issue, context, nowMs) {
   // Comment dates count only when the comments were actually read;
   // a failed comments read must not make a commented-on issue look
   // stale (nor a stale issue look fresh — the issue dates still count).
-  const commentDates = graphFailed('comments')
+  const commentDates = graphUnknown('comments')
     ? []
     : comments.map((comment) => comment && comment.created);
   const latestActivity = [issue && issue.updated, issue && issue.created]
@@ -272,13 +351,14 @@ function triageIssue(issue, context, nowMs) {
     });
   }
 
-  // Signal: open pull requests with no linked deployment.
-  // Suppressed when either the pull-request or the deployment query
-  // failed — an unreadable list is not proof there is no PR/deploy.
+  // Signal: open pull requests with no linked deployment. Fires
+  // ONLY when deployments are confirmed_absent: an unreadable or
+  // unverified-empty deployment list is not proof nothing shipped
+  // (B01). The open PRs themselves are present evidence (rows).
   const openPullRequests = pullRequests.filter(
     (pr) => pr && typeof pr.state === 'string' && /open/i.test(pr.state)
   );
-  if (!isDone && openPullRequests.length > 0 && deployments.length === 0 && !graphFailed('pullRequests') && !graphFailed('deployments')) {
+  if (!isDone && openPullRequests.length > 0 && deployments.length === 0 && contextStates.deployments === 'confirmed_absent') {
     signals.push({
       id: 'awaiting-deploy',
       label: 'Awaiting deploy',
@@ -293,9 +373,12 @@ function triageIssue(issue, context, nowMs) {
   }
 
   // Signal: bug, plus urgency keywords in the summary or description.
+  // A Done issue carries NO risk signals at all (B01): completed
+  // work is not re-triaged, so bug/urgency add neither score nor
+  // signals once the issue is Done.
   const issueType = (issue && issue.issueType) || '';
   const text = `${(issue && issue.summary) || ''} ${(issue && issue.description) || ''}`;
-  if (/bug/i.test(issueType)) {
+  if (!isDone && /bug/i.test(issueType)) {
     signals.push({
       id: 'bug',
       label: 'Bug',
@@ -304,7 +387,7 @@ function triageIssue(issue, context, nowMs) {
     });
     score += 1;
   }
-  if (URGENCY_PATTERN.test(text)) {
+  if (!isDone && URGENCY_PATTERN.test(text)) {
     signals.push({
       id: 'urgency-keywords',
       label: 'Urgency keywords',
@@ -317,7 +400,14 @@ function triageIssue(issue, context, nowMs) {
   // Signal: assignee overloaded. Weight 0 by design, it only affects the
   // assignee recommendation below.
   const assignee = (issue && issue.assignee) || null;
-  const assigneeActive = assigneeWorkload ? assigneeWorkload.activeCount : null;
+  // An unverified workload is null, never a number: no overload
+  // judgement and no keep/reassign reasoning may rest on it (B01).
+  const assigneeActive =
+    contextStates.workload === 'present' &&
+    assigneeWorkload &&
+    typeof assigneeWorkload.activeCount === 'number'
+      ? assigneeWorkload.activeCount
+      : null;
   const overloaded = !isDone && assignee && assigneeActive !== null && assigneeActive > OVERLOAD_THRESHOLD;
   if (overloaded) {
     signals.push({
@@ -366,13 +456,13 @@ function triageIssue(issue, context, nowMs) {
           action: 'assign',
           accountId: suggestion.accountId,
           displayName: suggestion.displayName,
-          reason: `${suggestion.displayName} has the lowest workload on the team (${workloadText(suggestion)}).`,
+          reason: `${suggestion.displayName} has the lowest verified workload on the team (${workloadText(suggestion)}).`,
         }
       : {
           action: 'ask-lead',
           accountId: null,
           displayName: null,
-          reason: 'The issue is unassigned and no team workload data is available, so ask the project lead who should take it.',
+          reason: 'The issue is unassigned and no teammate has a verified workload, so ask the project lead who should take it instead of guessing.',
         };
     nextSteps.push({
       text: assigneeRecommendation.action === 'assign'
@@ -381,19 +471,19 @@ function triageIssue(issue, context, nowMs) {
       reason: assigneeRecommendation.reason,
     });
   } else if (overloaded) {
-    const suggestion = leastLoadedMember(teamWorkloads, assignee.accountId);
+    const suggestion = leastLoadedMember(teamWorkloads, assignee.accountId, assigneeActive);
     assigneeRecommendation = suggestion
       ? {
           action: 'reassign',
           accountId: suggestion.accountId,
           displayName: suggestion.displayName,
-          reason: `${assignee.displayName || assignee.accountId} has ${assigneeActive} active work items (over the limit of ${OVERLOAD_THRESHOLD}); ${suggestion.displayName} has the lowest workload on the team (${workloadText(suggestion)}).`,
+          reason: `${assignee.displayName || assignee.accountId} has ${assigneeActive} active work items (over the limit of ${OVERLOAD_THRESHOLD}); ${suggestion.displayName} has a verified lower workload (${workloadText(suggestion)}).`,
         }
       : {
           action: 'keep',
           accountId: assignee.accountId,
           displayName: assignee.displayName,
-          reason: `${assignee.displayName || assignee.accountId} is overloaded but no teammate workload data is available to suggest an alternative.`,
+          reason: `${assignee.displayName || assignee.accountId} is overloaded but no teammate has a verified lower workload, so no reassign is suggested on unverified data.`,
         };
     if (assigneeRecommendation.action === 'reassign') {
       nextSteps.push({
@@ -412,21 +502,40 @@ function triageIssue(issue, context, nowMs) {
     };
   }
 
+  // An escalation must always carry an action (B01): a raised
+  // priority recommendation may never sit next to "No action
+  // needed". The raise step is added whenever the recommendation
+  // changes the priority, ahead of the signal-specific steps.
+  if (!isDone && recommendedPriority !== currentPriority) {
+    nextSteps.unshift({
+      text: `Raise the priority from ${currentPriority} to ${recommendedPriority} and let the assignee and project lead know.`,
+      reason: priorityReasons.join(' '),
+    });
+  }
+
   if (nextSteps.length === 0) {
-    nextSteps.push(
-      isDone
-        ? {
-            text: 'No action needed. This issue is already Done.',
-            reason: 'Completed issues do not need triage action.',
-          }
-        : {
-            text: 'No action needed. Keep the issue moving as planned.',
-            reason:
-              signals.length === 0
-                ? 'No risk signals were found.'
-                : 'Current priority and assignment already cover the active signals.',
-          }
-    );
+    if (isDone) {
+      nextSteps.push({
+        text: 'No action needed. This issue is already Done.',
+        reason: 'Completed issues do not need triage action.',
+      });
+    } else if (signals.length > 0) {
+      // Risk signals are active but the current priority already
+      // covers them: that still needs a human review step, not a
+      // "No action needed" (B01).
+      nextSteps.push({
+        text: 'Review the active risk signals with the assignee and confirm the plan still holds.',
+        reason: `Active signals: ${signals.map((signal) => signal.label).join(', ')}. The current priority (${currentPriority}) already covers them, so no priority change is recommended.`,
+      });
+    } else {
+      nextSteps.push({
+        text: 'No action needed. Keep the issue moving as planned.',
+        reason:
+          uncertainties.length > 0
+            ? 'No verified risk signals were found; unverified Graph evidence is listed separately and applied no penalty.'
+            : 'No risk signals were found.',
+      });
+    }
   }
 
   return {
@@ -439,6 +548,11 @@ function triageIssue(issue, context, nowMs) {
     priorityReasons,
     assignee: assigneeRecommendation,
     nextSteps,
+    // B01 evidence states, so the panel and the agent can show
+    // uncertainty instead of presenting an unverified empty Graph
+    // result as a confirmed absence.
+    contextStates,
+    uncertainties,
     evaluatedAt: new Date(now).toISOString(),
   };
 }
@@ -447,6 +561,9 @@ module.exports = {
   triageIssue,
   adfToText,
   normaliseIssueId,
+  deriveSourceState,
+  deriveWorkloadState,
+  leastLoadedMember,
   PRIORITY_RANKS,
   STALE_AFTER_DAYS,
   OVERLOAD_THRESHOLD,

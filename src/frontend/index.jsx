@@ -158,6 +158,13 @@ const App = () => {
   const triage = result && result.ok ? result.triage : null;
   const triageContext = result && result.ok ? result.context : null;
   const sources = (triageContext && triageContext.sources) || {};
+  // B01 tri-state evidence: an `unknown` source (failed, skipped or
+  // unverified-empty Graph read) is shown as "could not be
+  // verified", never as a confirmed absence.
+  const states =
+    (triage && triage.contextStates) ||
+    (triageContext && triageContext.states) ||
+    {};
 
   return (
     <Fragment>
@@ -192,6 +199,9 @@ const App = () => {
             </Text>
             {triage.priorityReasons.map((reason, index) => (
               <Text key={`reason-${index}`}>• {reason}</Text>
+            ))}
+            {(triage.uncertainties || []).map((uncertainty, index) => (
+              <Text key={`uncertainty-${index}`}>• {uncertainty}</Text>
             ))}
             <Text>
               Assignee: {triage.assignee.displayName || 'Unassigned'} —{' '}
@@ -231,6 +241,11 @@ const App = () => {
             <Heading size="small">Linked goals</Heading>
             {sources.goals === 'error' ? (
               <Text>Goals could not be read from Teamwork Graph.</Text>
+            ) : states.goals === 'unknown' ? (
+              <Text>
+                Linked goals could not be verified from Teamwork Graph, so
+                no penalty was applied for a missing goal link.
+              </Text>
             ) : triageContext && triageContext.goals.length === 0 ? (
               <Text>No goals linked to this issue.</Text>
             ) : (
@@ -254,6 +269,10 @@ const App = () => {
             <Heading size="small">Recent decisions</Heading>
             {sources.comments === 'error' ? (
               <Text>Comments could not be read from Teamwork Graph.</Text>
+            ) : states.comments === 'unknown' ? (
+              <Text>
+                Recent comments could not be verified from Teamwork Graph.
+              </Text>
             ) : triageContext && triageContext.comments.length === 0 ? (
               <Text>No recent comments found for this issue.</Text>
             ) : (
@@ -271,6 +290,13 @@ const App = () => {
             <Heading size="small">Linked work</Heading>
             {sources.pullRequests === 'error' || sources.deployments === 'error' ? (
               <Text>Linked work could not be read from Teamwork Graph.</Text>
+            ) : states.pullRequests === 'unknown' &&
+              states.deployments === 'unknown' ? (
+              <Text>
+                Linked pull requests and deployments could not be verified
+                from Teamwork Graph, so no penalty was applied for a
+                missing deployment.
+              </Text>
             ) : !triageContext ||
               (triageContext.pullRequests.length === 0 &&
                 triageContext.deployments.length === 0) ? (
