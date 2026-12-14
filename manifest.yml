@@ -11,7 +11,11 @@ modules:
     - key: triage-agent
       name: Triage Context Agent
       description: Triage Jira issues using Teamwork Graph context — goals, people, decisions and linked work.
-      prompt: prompts/prompt.md
+      # Prompt as a declared resource (Forge CLI >= 10.6.0): a bare
+      # path like "prompts/prompt.md" is read as literal prompt text,
+      # so the file content would never load. The resource path is
+      # the directory; the file name follows the semicolon.
+      prompt: resource:triage-prompts;prompt.md
       conversationStarters:
         - Triage this issue
         - Check assignee capacity and linked goals for this issue
@@ -87,6 +91,8 @@ modules:
 resources:
   - key: main
     path: src/frontend/index.jsx
+  - key: triage-prompts
+    path: prompts
 permissions:
   scopes:
     - read:jira-work

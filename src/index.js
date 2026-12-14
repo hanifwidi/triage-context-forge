@@ -67,6 +67,13 @@ function toIssueShape(jiraIssue) {
           displayName: fields.assignee.displayName,
         }
       : null,
+    // Reporter anchors the team lookup for unassigned issues.
+    reporter: fields.reporter
+      ? {
+          accountId: fields.reporter.accountId,
+          displayName: fields.reporter.displayName,
+        }
+      : null,
     updated: fields.updated || null,
     created: fields.created || null,
   };
@@ -228,6 +235,8 @@ export async function getAssigneeWorkload(payload) {
     userId,
     activeCount: result.activeCount,
     items: result.items,
+    truncated: result.truncated === true,
+    countIsLowerBound: result.countIsLowerBound === true,
   };
 }
 

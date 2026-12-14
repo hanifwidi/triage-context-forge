@@ -511,7 +511,9 @@ test('stale check ignores comment dates when the comments read failed', () => {
 });
 
 // 13. The wired get-assignee-workload helper returns OPEN items only:
-//     To Do and In Progress count; Done, Closed, Resolved and no-status do not.
+//     To Do and In Progress count; Done, Closed and Resolved do not.
+//     (No-status items are covered by P1-1: they make the count
+//     unverified instead of silently counting as zero load.)
 asyncTest('twg assignee workload returns open items only', async () => {
   const seen = [];
   const client = fakeTwgClient((op) => {
@@ -525,7 +527,6 @@ asyncTest('twg assignee workload returns open items only', async () => {
             { id: 'w3', key: 'KAN-3', status: { name: 'Done' } },
             { id: 'w4', key: 'KAN-4', status: { name: 'Closed' } },
             { id: 'w5', key: 'KAN-5', status: { name: 'Resolved' } },
-            { id: 'w6', key: 'KAN-6' },
           ]),
         },
       };
@@ -1285,6 +1286,145 @@ test('B01 escalation carries an action step', () => {
   assert.ok(covered.signals.some((signal) => signal.id === 'stale'));
   assert.ok(!covered.nextSteps.some((step) => step.text.includes('No action needed')));
 });
+
+// P1-1. Missing status must not report zero active: one status-less
+// item makes the whole count unverified (null), never a number.
+asyncTest('P1 missing status makes workload unverified, not zero', async () => {
+  const client = fakeTwgClient(() => ({
+    data: {
+      atlassianUserAssignedJiraWorkItems: connection([
+        { id: 'w1', key: 'KAN-1' },
+      ]),
+    },
+  }));
+  const result = await twg.fetchAssigneeWorkload(client, 'ari:cloud:identity::user/u1');
+  assert.strictEqual(result.ok, false);
+  assert.strictEqual(result.state, 'unknown');
+  assert.strictEqual(result.activeCount, null);
+  assert.strictEqual(result.error, 'UNVERIFIED_MISSING_STATUS');
+});
+
+// P1-2. Pagination: 25 Done items on page 1 must not hide active
+// items on page 2; the cursor is followed.
+asyncTest('P1 workload paginates beyond the first 25 items', async () => {
+  const page1 = Array.from({ length: 25 }, (_, i) => (
+    { id: `d${i}`, key: `KAN-${i}`, status: { name: 'Done' } }
+  ));
+  const client = fakeTwgClient((op, vars) => {
+    if (!vars.after) {
+      return { data: { atlassianUserAssignedJiraWorkItems: {
+        edges: page1.map((node) => ({ node })),
+        pageInfo: { hasNextPage: true, endCursor: 'cursor-1' },
+      } } };
+    }
+    assert.strictEqual(vars.after, 'cursor-1');
+    return { data: { atlassianUserAssignedJiraWorkItems: connection([
+      { id: 'a1', key: 'KAN-100', status: { name: 'To Do' } },
+      { id: 'a2', key: 'KAN-101', status: { name: 'In Progress' } },
+    ]) } };
+  });
+  const result = await twg.fetchAssigneeWorkload(client, 'ari:cloud:identity::user/u1');
+  assert.strictEqual(result.ok, true);
+  assert.strictEqual(result.activeCount, 2);
+});
+
+// P1-3. Custom status handling: the status category decides, so a
+// custom "Released" in the done category is not load, and a custom
+// active name in the indeterminate category is.
+asyncTest('P1 custom status uses status category', async () => {
+  const client = fakeTwgClient(() => ({
+    data: {
+      atlassianUserAssignedJiraWorkItems: connection([
+        { id: 'w1', key: 'KAN-1', status: { name: 'Released', statusCategory: { key: 'done' } } },
+        { id: 'w2', key: 'KAN-2', status: { name: 'Released' } },
+        { id: 'w3', key: 'KAN-3', status: { name: 'In Review', statusCategory: { key: 'indeterminate' } } },
+        { id: 'w4', key: 'KAN-4', status: { name: 'Backlog', statusCategory: { key: 'new' } } },
+      ]),
+    },
+  }));
+  const result = await twg.fetchAssigneeWorkload(client, 'ari:cloud:identity::user/u1');
+  assert.strictEqual(result.ok, true);
+  assert.strictEqual(result.activeCount, 2);
+  assert.deepStrictEqual(result.items.map((item) => item.key), ['KAN-3', 'KAN-4']);
+});
+
+// P1-4. Never suggest a teammate who is also over the limit:
+// owner 7, only teammate 6 -> keep, no reassign. Unassigned with
+// only over-limit teammates -> ask-lead.
+test('P1 over-limit teammate is never suggested', () => {
+  const overloaded = triageIssue(
+    { ...B01_ISSUE, assignee: { accountId: 'anna', displayName: 'Anna' } },
+    {
+      goals: [{ id: 'g-1' }], comments: [], pullRequests: [], deployments: [],
+      assigneeWorkload: { activeCount: 7 },
+      teamWorkloads: [{ accountId: 'u1', displayName: 'Uma', activeCount: 6 }],
+    },
+    NOW
+  );
+  assert.strictEqual(overloaded.assignee.action, 'keep');
+
+  const unassigned = triageIssue(
+    { ...B01_ISSUE, assignee: null },
+    {
+      goals: [{ id: 'g-1' }], comments: [], pullRequests: [], deployments: [],
+      assigneeWorkload: null,
+      teamWorkloads: [{ accountId: 'u1', displayName: 'Uma', activeCount: 6 }],
+    },
+    NOW
+  );
+  assert.strictEqual(unassigned.assignee.action, 'ask-lead');
+});
+
+// P1-5. Unassigned handling live path: team lookup anchors on the
+// reporter, so a verified within-limit teammate is suggested.
+asyncTest('P1 unassigned issue suggests reporter teammate within limit', async () => {
+  const client = fakeTwgClient((op, vars) => {
+    switch (op) {
+      case 'triage_echo':
+        return { data: { echo: 'Hello World!' } };
+      case 'triage_userTeams':
+        return { data: { atlassianUserInTeams: connection([{ id: 'ari:cloud:identity::team/t-1', displayName: 'Squad' }]) } };
+      case 'triage_teamMembers':
+        return { data: { atlassianTeamMembers: connection([
+          { id: 'ari:cloud:identity::user/u1', accountId: 'u1', name: 'Uma' },
+          { id: 'ari:cloud:identity::user/u2', accountId: 'u2', name: 'Vic' },
+        ]) } };
+      case 'triage_assignedWork': {
+        const count = vars.userId.endsWith('/u1') ? 2 : 6;
+        return { data: { atlassianUserAssignedJiraWorkItems: connection(
+          Array.from({ length: count }, (_, i) => (
+            { id: `i-${i}`, key: `KAN-${i}`, status: { name: 'To Do' } }
+          ))
+        ) } };
+      }
+      default: {
+        const field = {
+          triage_workItemGoals: 'jiraWorkItemGoals',
+          triage_workItemComments: 'jiraWorkItemComments',
+          triage_linkedPullRequests: 'jiraWorkItemLinkedExternalPullRequests',
+          triage_linkedDeployments: 'jiraWorkItemLinkedExternalDeployments',
+        }[op];
+        return { data: { [field]: connection([]) } };
+      }
+    }
+  });
+  const issue = {
+    id: '10000', key: 'KAN-1', summary: 'Unassigned work', description: '',
+    issueType: 'Task', status: 'To Do', priority: 'Medium',
+    assignee: null,
+    reporter: { accountId: 'u-reporter', displayName: 'Rae' },
+    updated: daysAgo(1), created: daysAgo(2),
+  };
+  const context = await twg.fetchTriageContext(client, issue, 'cloud-1');
+  assert.deepStrictEqual(context.teamWorkloads, [
+    { accountId: 'u1', displayName: 'Uma', activeCount: 2 },
+    { accountId: 'u2', displayName: 'Vic', activeCount: 6 },
+  ]);
+  const result = triageIssue(issue, context, NOW);
+  assert.strictEqual(result.assignee.action, 'assign');
+  assert.strictEqual(result.assignee.accountId, 'u1');
+});
+
 
 (async () => {
   await Promise.all(pendingAsync);

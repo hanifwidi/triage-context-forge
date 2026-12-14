@@ -175,6 +175,9 @@ function leastLoadedMember(teamWorkloads, excludeAccountId, currentActiveCount) 
       typeof member.activeCount === 'number' &&
       Number.isFinite(member.activeCount) &&
       member.activeCount >= 0 &&
+      // Never suggest a teammate who is themselves over the limit
+      // (audit P1: owner 7, teammate 6 was still suggested).
+      member.activeCount <= OVERLOAD_THRESHOLD &&
       (typeof currentActiveCount !== 'number' ||
         member.activeCount < currentActiveCount)
   );
@@ -462,7 +465,7 @@ function triageIssue(issue, context, nowMs) {
           action: 'ask-lead',
           accountId: null,
           displayName: null,
-          reason: 'The issue is unassigned and no teammate has a verified workload, so ask the project lead who should take it instead of guessing.',
+          reason: 'The issue is unassigned and no teammate has a verified workload within the limit, so ask the project lead who should take it instead of guessing.',
         };
     nextSteps.push({
       text: assigneeRecommendation.action === 'assign'
@@ -483,7 +486,7 @@ function triageIssue(issue, context, nowMs) {
           action: 'keep',
           accountId: assignee.accountId,
           displayName: assignee.displayName,
-          reason: `${assignee.displayName || assignee.accountId} is overloaded but no teammate has a verified lower workload, so no reassign is suggested on unverified data.`,
+          reason: `${assignee.displayName || assignee.accountId} is overloaded but no teammate has a verified workload within the limit of ${OVERLOAD_THRESHOLD}, so no reassign is suggested on unverified or over-limit data.`,
         };
     if (assigneeRecommendation.action === 'reassign') {
       nextSteps.push({

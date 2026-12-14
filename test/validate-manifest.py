@@ -89,15 +89,46 @@ for panel in modules.get('jira:issuePanel', []):
     check(panel.get('resource') in resource_keys,
           f'panel resource "{panel.get("resource")}" exists')
 
-# rovo:agent prompt file exists.
+# rovo:agent prompt must resolve to file CONTENT, not a literal path.
+# Forge reads a bare path ("prompts/prompt.md") as literal prompt text,
+# so the only accepted file form is the documented resource reference
+# "resource:<resource-key>;<file>" with the resource declared in
+# `resources:` (its path is the directory) and the file present on disk
+# with non-trivial content. An inline prompt is also accepted, but it
+# must look like prose, never like a bare file path.
+import os
+
+resource_paths = {
+    entry['key']: entry.get('path', '')
+    for entry in manifest.get('resources', [])
+}
 for agent in modules.get('rovo:agent', []):
     prompt = agent.get('prompt', '')
-    if prompt and not prompt.startswith('You '):
-        check(prompt.endswith('.md'),
-              f'agent prompt "{prompt}" is a file reference')
+    check(bool(prompt), 'agent prompt is present')
+    resource_match = re.match(r'^resource:([A-Za-z0-9_-]+);(.+)$', prompt or '')
+    if resource_match:
+        prompt_resource_key, prompt_file = resource_match.groups()
+        check(prompt_resource_key in resource_paths,
+              f'agent prompt resource "{prompt_resource_key}" is declared in resources')
+        prompt_path = os.path.join(
+            resource_paths.get(prompt_resource_key, ''), prompt_file)
+        check(os.path.isfile(prompt_path),
+              f'agent prompt file "{prompt_path}" exists')
+        prompt_content = ''
+        if os.path.isfile(prompt_path):
+            with open(prompt_path, encoding='utf-8') as handle:
+                prompt_content = handle.read()
+        check(len(prompt_content.strip()) > len(prompt),
+              'agent prompt resolves to file content, not the literal path')
+        check(prompt_content.strip() != prompt.strip(),
+              'agent prompt content differs from the resource reference')
+    else:
+        check(not re.match(r'^[\w./-]+\.(md|txt)$', (prompt or '').strip()),
+              'agent prompt is not a bare file path (Forge would read it literally)')
+        check(len((prompt or '').strip()) > 50,
+              'inline agent prompt is substantive prose')
 
 # Skill source directories exist.
-import os
 for skill in modules.get('rovo:skill', []):
     source_dir = (skill.get('source') or {}).get('dir')
     check(bool(source_dir) and os.path.isdir(source_dir),

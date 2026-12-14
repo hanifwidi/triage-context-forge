@@ -200,20 +200,24 @@ function buildLinkedDeploymentsQuery(issueAri) {
 /**
  * Work items assigned to a user (workload).
  * Curated field: atlassianUserAssignedJiraWorkItems(userId: ID!)
- * Node: JiraWorkItem { id, key, status { name } }. The status is
- * selected so the workload counts OPEN items only (a Done item is not
- * load); selecting it touches JiraWorkItemStatus, which is why the
- * manifest also declares read:graph:issue-status:jira.
+ * Node: JiraWorkItem { id, key, status { name statusCategory { key } } }.
+ * The status is selected so the workload counts OPEN items only (a
+ * Done item is not load); selecting it touches JiraWorkItemStatus,
+ * which is why the manifest also declares
+ * read:graph:issue-status:jira. The status CATEGORY key
+ * (new/indeterminate/done) is the primary done signal so custom
+ * status names (e.g. "Released" in the done category) classify
+ * correctly; the name is only a fallback.
  */
-function buildUserAssignedWorkItemsQuery(userAri) {
+function buildUserAssignedWorkItemsQuery(userAri, after) {
   return {
     query: `query triage_assignedWork($userId: ID!, $first: Int, $after: String) {
       atlassianUserAssignedJiraWorkItems(userId: $userId, first: $first, after: $after) {
-        edges { node { ... on JiraWorkItem { id key status { name } } } }
+        edges { node { ... on JiraWorkItem { id key status { name statusCategory { key } } } } }
         pageInfo { hasNextPage endCursor }
       }
     }`,
-    variables: { userId: userAri, first: TWG_FIRST, after: null },
+    variables: { userId: userAri, first: TWG_FIRST, after: after || null },
     operationName: `${OP_PREFIX}assignedWork`,
   };
 }
@@ -341,20 +345,38 @@ function mapDeployment(node) {
 }
 
 function mapWorkItem(node) {
+  const status = (node && node.status) || null;
+  const category = (status && status.statusCategory) || null;
   return {
     id: (node && node.id) || null,
     key: (node && node.key) || null,
-    statusName: (node && node.status && node.status.name) || null,
+    statusName: (status && status.name) || null,
+    statusCategoryKey: (category && category.key) || null,
   };
 }
 
-// "Active" means open: a Done/Closed/Resolved item is not load, and an item
-// with no status at all is not counted as open either (same rule as the
-// field-tested reference implementation).
+const DONE_STATUS_NAMES = /^(done|closed|resolved|released|completed|cancelled|canceled)$/i;
+
+// Classify one assigned work item. The Jira status category wins
+// over the display name: category "done" is finished whatever the
+// custom status is called ("Released", "Shipped to prod", ...), and
+// "new"/"indeterminate" are active. Without a category, known
+// finished names are done and any other named status is active. An
+// item with neither name nor category is `unknown` — it must never
+// silently count as zero load (audit P1).
+function classifyWorkItem(item) {
+  const category = item && item.statusCategoryKey
+    ? String(item.statusCategoryKey).toLowerCase()
+    : null;
+  if (category === 'done') return 'done';
+  if (category === 'new' || category === 'indeterminate') return 'active';
+  const name = item && item.statusName ? String(item.statusName).trim() : '';
+  if (!name) return 'unknown';
+  return DONE_STATUS_NAMES.test(name) ? 'done' : 'active';
+}
+
 function openWorkItems(items) {
-  return (items || []).filter(
-    (item) => item.statusName && !/^(done|closed|resolved)$/i.test(item.statusName)
-  );
+  return (items || []).filter((item) => classifyWorkItem(item) === 'active');
 }
 
 // Used by the get-goal-progress / user goals-projects wiring; kept
@@ -418,10 +440,13 @@ function connectionInfo(data, field, mapper) {
     .map((edge) => edge && edge.node)
     .filter(Boolean)
     .map(mapper);
+  const pageInfo = connection.pageInfo || {};
   return {
     wellFormed: true,
     nodes,
     state: nodes.length > 0 ? 'present' : 'unknown',
+    hasNextPage: pageInfo.hasNextPage === true,
+    endCursor: pageInfo.endCursor || null,
   };
 }
 
@@ -501,23 +526,98 @@ function emptyContext(live, note, sources, states) {
 // looks identical), so it also returns activeCount null with state
 // `unknown` instead of claiming 0. Rows returned — even all Done —
 // prove the read works, so an open count of 0 is then verified.
+// Hard cap on workload pagination: 10 pages x 25 = 250 assigned
+// items. Beyond that the count is a lower bound, reported as such.
+const WORKLOAD_MAX_PAGES = 10;
+
 async function fetchAssigneeWorkload(apiClient, userAri) {
   if (!apiClient || !userAri) {
     return { ok: false, state: 'unknown', activeCount: null, items: [], error: 'MISSING_USER_ARI' };
   }
-  const res = await runTwgQuery(apiClient, buildUserAssignedWorkItemsQuery(userAri));
-  if (!res.ok) {
-    return { ok: false, state: 'unknown', activeCount: null, items: [], error: res.error };
+  // Paginate: the curated query caps `first` at 25, so a single page
+  // silently undercounts anyone with more assigned items (audit P1:
+  // 25 Done items on page 1 hid the active items on page 2).
+  const allItems = [];
+  let after = null;
+  let truncated = false;
+  for (let page = 0; page < WORKLOAD_MAX_PAGES; page++) {
+    const res = await runTwgQuery(apiClient, buildUserAssignedWorkItemsQuery(userAri, after));
+    if (!res.ok) {
+      return { ok: false, state: 'unknown', activeCount: null, items: [], error: res.error };
+    }
+    const info = connectionInfo(res.data, 'atlassianUserAssignedJiraWorkItems', mapWorkItem);
+    if (!info.wellFormed) {
+      return { ok: false, state: 'unknown', activeCount: null, items: [], error: 'MALFORMED_WORKLOAD_CONNECTION' };
+    }
+    allItems.push(...info.nodes);
+    if (!info.hasNextPage) break;
+    if (!info.endCursor) { truncated = true; break; }
+    after = info.endCursor;
+    if (page === WORKLOAD_MAX_PAGES - 1) truncated = true;
   }
-  const info = connectionInfo(res.data, 'atlassianUserAssignedJiraWorkItems', mapWorkItem);
-  if (!info.wellFormed) {
-    return { ok: false, state: 'unknown', activeCount: null, items: [], error: 'MALFORMED_WORKLOAD_CONNECTION' };
-  }
-  if (info.nodes.length === 0) {
+  if (allItems.length === 0) {
     return { ok: false, state: 'unknown', activeCount: null, items: [], error: 'UNVERIFIED_EMPTY_WORKLOAD' };
   }
-  const openItems = openWorkItems(info.nodes);
-  return { ok: true, state: 'present', activeCount: openItems.length, items: openItems, error: null };
+  const openItems = openWorkItems(allItems);
+  // An item with no readable status cannot be classified; claiming
+  // the verified-open count as the total would understate load.
+  if (allItems.some((item) => classifyWorkItem(item) === 'unknown')) {
+    return {
+      ok: false, state: 'unknown', activeCount: null, items: openItems,
+      error: 'UNVERIFIED_MISSING_STATUS',
+    };
+  }
+  if (truncated && openItems.length <= OVERLOAD_THRESHOLD) {
+    // More pages exist but were not read, and the partial count does
+    // not already prove overload: "within the limit" is unverified.
+    return {
+      ok: false, state: 'unknown', activeCount: null, items: openItems,
+      truncated: true, error: 'UNVERIFIED_WORKLOAD_TRUNCATED',
+    };
+  }
+  return {
+    ok: true, state: 'present', activeCount: openItems.length,
+    items: openItems, truncated, countIsLowerBound: truncated, error: null,
+  };
+}
+
+// Best-effort team workloads anchored on one user (the assignee when
+// overloaded, the reporter when the issue is unassigned): their
+// teams, the members, and each member's real workload. Never
+// invents a count — a member whose workload read fails or is
+// unverified gets activeCount null, and triage.js never recommends
+// an unknown or over-limit workload. Returns [] on any failure.
+async function fetchTeamWorkloads(apiClient, anchorAri, excludeAccountId) {
+  try {
+    const teamsRes = await runTwgQuery(apiClient, buildUserTeamsQuery(anchorAri));
+    if (!teamsRes.ok) return [];
+    const teams = nodesFrom(teamsRes.data, 'atlassianUserInTeams', mapTeam);
+    const membersByTeam = await Promise.all(
+      teams.slice(0, 3).map((team) => runTwgQuery(apiClient, buildTeamMembersQuery(team.id)))
+    );
+    const members = membersByTeam.flatMap((teamRes) => (
+      teamRes.ok ? nodesFrom(teamRes.data, 'atlassianTeamMembers', mapMember) : []
+    ));
+    const seenAccountIds = new Set(excludeAccountId ? [excludeAccountId] : []);
+    const uniqueMembers = members.filter((member) => {
+      if (!member.accountId || seenAccountIds.has(member.accountId)) return false;
+      seenAccountIds.add(member.accountId);
+      return true;
+    });
+    return await Promise.all(
+      uniqueMembers.slice(0, 12).map(async (member) => {
+        const memberRes = await fetchAssigneeWorkload(
+          apiClient, userAriFromAccountId(member.accountId));
+        return {
+          accountId: member.accountId,
+          displayName: member.displayName,
+          activeCount: memberRes.ok ? memberRes.activeCount : null,
+        };
+      })
+    );
+  } catch (error) {
+    return [];
+  }
 }
 
 // Fetch the updates for a goal from Teamwork Graph. Never throws and never
@@ -704,9 +804,10 @@ async function fetchTriageContext(apiClient, issue, cloudId) {
     if (workloadRes.ok) {
       sources.workload = 'ok';
       assigneeWorkload = { activeCount: workloadRes.activeCount };
-    } else if (workloadRes.error === 'UNVERIFIED_EMPTY_WORKLOAD') {
-      // The read ran but returned no rows: unverified, not a
-      // failure and not a verified zero (B01).
+    } else if (String(workloadRes.error || '').startsWith('UNVERIFIED_')) {
+      // The read ran but cannot prove the count (empty connection,
+      // unreadable statuses, or truncated pagination): unverified,
+      // not a failure and not a verified zero (B01/P1).
       sources.workload = 'ok';
       unverifiedNames.push('workload');
     } else {
@@ -715,57 +816,28 @@ async function fetchTriageContext(apiClient, issue, cloudId) {
       failedNames.push('workload');
     }
 
-    // Team workloads are resolved best-effort: if the team lookup
-    // fails, the assignee recommendation falls back to "keep" instead
-    // of erroring. Each member's workload is read for real (one page
-    // each, in parallel, capped at 12 members) — never invented: a
-    // member whose workload query fails gets activeCount null, and
-    // triage.js sorts unknown workloads last and says so.
-    //
-    // The team lookup is skipped entirely when the assignee exists
-    // and is within the overload limit of 5: triage.js only reads
-    // teamWorkloads in the reassign branch (assignee overloaded) and
-    // the assign branch (no assignee — never reached from this block),
-    // so the common case drops from ~22 GraphQL calls to ~6 with an
-    // identical triage output. When the workload could not be read or
-    // is over the limit, the lookup runs as before (conservative).
+    // Team workloads are resolved best-effort (fetchTeamWorkloads):
+    // a failed lookup falls back to "keep" instead of erroring, and
+    // unknown member workloads stay null. The lookup is skipped
+    // when the assignee is verified within the overload limit:
+    // triage.js only reads teamWorkloads in the reassign branch, so
+    // the common case stays at ~6 GraphQL calls with identical
+    // output. When the workload is unverified or over the limit,
+    // the lookup runs as before (conservative).
     const assigneeWithinLimit = workloadRes.ok && workloadRes.activeCount <= OVERLOAD_THRESHOLD;
     if (!assigneeWithinLimit) {
-      try {
-        const teamsRes = await runTwgQuery(apiClient, buildUserTeamsQuery(assigneeAri));
-        if (teamsRes.ok) {
-          const teams = nodesFrom(teamsRes.data, 'atlassianUserInTeams', mapTeam);
-          const membersByTeam = await Promise.all(
-            teams.slice(0, 3).map((team) => runTwgQuery(apiClient, buildTeamMembersQuery(team.id)))
-          );
-          const members = membersByTeam.flatMap((teamRes) => (
-            teamRes.ok ? nodesFrom(teamRes.data, 'atlassianTeamMembers', mapMember) : []
-          ));
-          const seenAccountIds = new Set(
-            issue.assignee && issue.assignee.accountId ? [issue.assignee.accountId] : []
-          );
-          const uniqueMembers = members.filter((member) => {
-            if (!member.accountId || seenAccountIds.has(member.accountId)) {
-              return false;
-            }
-            seenAccountIds.add(member.accountId);
-            return true;
-          });
-          const memberWorkloads = await Promise.all(
-            uniqueMembers
-              .slice(0, 12)
-              .map(async (member) => {
-                const memberWorkloadRes = await fetchAssigneeWorkload(apiClient, userAriFromAccountId(member.accountId));
-                if (!memberWorkloadRes.ok) return { accountId: member.accountId, displayName: member.displayName, activeCount: null };
-                return { accountId: member.accountId, displayName: member.displayName, activeCount: memberWorkloadRes.activeCount };
-              })
-          );
-          teamWorkloads = memberWorkloads;
-        }
-      } catch (error) {
-        teamWorkloads = [];
-      }
+      teamWorkloads = await fetchTeamWorkloads(
+        apiClient, assigneeAri,
+        issue.assignee && issue.assignee.accountId);
     }
+  } else if (issue.reporter && issue.reporter.accountId) {
+    // Unassigned issue (audit P1): anchor the team lookup on the
+    // reporter so triage.js can suggest the least-loaded verified
+    // teammate within the limit instead of always asking the lead.
+    // Without a reporter there is no team context and triage.js
+    // honestly falls back to ask-lead.
+    teamWorkloads = await fetchTeamWorkloads(
+      apiClient, userAriFromAccountId(issue.reporter.accountId), null);
   }
 
   const noteParts = [];
@@ -817,6 +889,8 @@ module.exports = {
   unknownStates,
   fetchTriageContext,
   fetchAssigneeWorkload,
+  fetchTeamWorkloads,
+  classifyWorkItem,
   fetchGoalUpdates,
   latestGoalUpdate,
 };

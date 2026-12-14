@@ -22,10 +22,16 @@ people, decisions, and linked work.
 bonus field is single-choice, so only one could be selected. The Rovo agent and
 MCP actions below are shipped capabilities of the same app, not separate entries.)
 
-## One app, three surfaces, one engine
+## One app, three surfaces, one scoring core
 
-The same deterministic triage engine (`src/triage.js`) drives all three
-surfaces, so the panel, the agent, and the MCP tools can never disagree:
+The Jira panel and the `get-triage-context` action run the same
+deterministic triage engine (`src/triage.js`), so their priority and
+assignee recommendations come from identical rules. The two other
+actions return focused workload and goal summaries; they do not run
+the scoring engine. The Rovo agent phrases the deterministic result
+and adds the semantic checks below — it does not override the rules,
+but as an LLM surface it is not guaranteed to phrase every result
+identically.
 
 | Surface | What it does |
 |---------|--------------|
@@ -33,7 +39,10 @@ surfaces, so the panel, the agent, and the MCP tools can never disagree:
 | **Rovo agent — "Triage Context Agent"** | Gives the same recommendation conversationally in Rovo Chat. Ask "Triage this issue" and it answers from the same live context, plus goal progress when a linked goal matters. |
 | **MCP actions** | `get-triage-context`, `get-assignee-workload`, and `get-goal-progress` expose the same live reads to other agents and tools. |
 
-Beyond phrasing the deterministic score, the Rovo agent handles the two checks that genuinely require language understanding and deeper graph traversal: flagging **decision conflicts** when a recent comment contradicts the issue's current workflow status, and pulling live `AtlassianGoalUpdate` progress (`ON_TRACK` / `AT_RISK`, score, and latest update summary) for linked goals via `get-goal-progress`. Arithmetic scoring stays 100% deterministic across all three surfaces—with no Forge LLM API calls anywhere in the app—while Rovo adds semantic contradiction detection without ever overriding or inventing priority rules.
+Beyond phrasing the deterministic score, the Rovo agent handles the two checks that genuinely require language understanding and deeper graph traversal: flagging **decision conflicts** when a recent comment contradicts the issue's current workflow status, and pulling live `AtlassianGoalUpdate` progress (`ON_TRACK` / `AT_RISK`, score, and latest update summary) for linked goals via `get-goal-progress`. Arithmetic scoring stays deterministic in the panel and
+`get-triage-context`—with no Forge LLM API calls anywhere in the
+app—while Rovo adds semantic contradiction detection on top of the
+deterministic result.
 
 ## How the recommendation works
 
@@ -51,17 +60,28 @@ is never re-prioritised.
 
 | Signal | Weight | Meaning |
 |--------|--------|---------|
-| No linked goal | +1 | No goal is linked to the issue, so the work may lack direction. |
+| No linked goal | +1 | Only on confirmed absence (see fail-closed note below); an unverified empty Graph result adds no points. |
 | Stale | +1 | No activity for more than 7 days and the issue is not Done. |
-| Awaiting deploy | +1 | Open pull requests exist but no deployment is linked. |
+| Awaiting deploy | +1 | Open pull requests exist and deployment absence is confirmed; unverified deployment reads add no points. |
 | Bug | +1 | The issue type is Bug. |
 | Urgency keywords | +2 | The summary or description mentions a crash, outage, security issue, or blocker (word-boundary matched, so "download" never triggers on "down"). |
 | Assignee overloaded | +0 | The assignee has more than 5 active work items. This changes the assignee recommendation, not the priority. |
 
 The assignee is kept when their open work items stay within the limit of 5;
-otherwise the least-loaded teammate is suggested. Nothing is invented: when
-Teamwork Graph cannot be read, the app says so instead of making up a number.
-A failed read never masquerades as "no goals" or "no pull requests".
+otherwise the least-loaded teammate **within the limit** is suggested —
+an over-limit or unverified teammate is never recommended. Workload
+reads paginate beyond the Graph's 25-row page cap and classify items
+by Jira status category, so custom statuses count correctly; an item
+whose status cannot be read makes the count unverified instead of
+silently counting as zero load.
+
+**Fail-closed Graph evidence:** a live Graph read that returns zero
+rows cannot distinguish "nothing linked" from "scope not granted"
+(missing scopes silently omit rows), so the no-goal and
+awaiting-deploy penalties fire only on *confirmed absence* and stay
+suppressed — with the uncertainty shown in the panel — on unverified
+empty results. Nothing is invented: when Teamwork Graph cannot be
+read, the app says so instead of making up a number.
 
 ## Live, not a stub
 
@@ -81,17 +101,19 @@ the limit of 5", and 1 next step. Panel and Rovo agent on demo issue CLSD-2
 agree: Recommended priority High (from Medium), stale 1,365 days, no linked
 goal, assignee Mitch Davis with 0 active work items.
 
-**Cost to run: $0.** No LLM calls, no Forge Storage, no database, no cookies,
-no tracking, no data stored. The app only reads live Jira and Teamwork Graph
+**No direct AI or storage cost in the app itself:** no Forge LLM
+calls, no Forge Storage, no database, no cookies, no tracking, no
+data stored. Standard Forge platform usage charges may still apply
+depending on volume. The app only reads live Jira and Teamwork Graph
 data. See [PRIVACY.md](PRIVACY.md) and [TERMS.md](TERMS.md).
 
 ## Local checks (no auth needed)
 
 ```bash
 npm install
-npm test                          # 31 tests, triage rules + Teamwork Graph client
+npm test                          # 43 tests, triage rules + Teamwork Graph client
 node test/syntax-check.js         # parses all src files including JSX
-python3 test/validate-manifest.py # 54 manifest structure checks
+python3 test/validate-manifest.py # 59 manifest structure checks
 npm run lint                      # eslint, clean
 forge lint                        # 0 issues (requires login + registered app id)
 ```
@@ -120,7 +142,7 @@ triage-context/
 ├── prompts/
 │   └── prompt.md                # Rovo agent prompt
 └── test/
-    ├── triage.test.js           # 31 tests
+    ├── triage.test.js           # 43 tests
     ├── syntax-check.js
     └── validate-manifest.py
 ```
