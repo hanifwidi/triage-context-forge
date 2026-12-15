@@ -21,7 +21,9 @@ jobs:
       - name: Install Forge CLI
         run: npm install -g @forge/cli@16.1.0
       - name: Verify login
-        run: forge whoami
+        run: |
+          forge settings set usage-analytics false --non-interactive
+          forge whoami --non-interactive
       - name: Tests
         run: |
           npm ci --ignore-scripts || npm install --ignore-scripts
