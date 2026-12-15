@@ -1,0 +1,38 @@
+name: Forge deploy
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Deploy target
+        type: choice
+        options: [development, production, both]
+        default: both
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      FORGE_EMAIL: ${{ secrets.FORGE_EMAIL }}
+      FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install Forge CLI
+        run: npm install -g @forge/cli@16.1.0
+      - name: Verify login
+        run: forge whoami
+      - name: Tests
+        run: |
+          npm ci --ignore-scripts || npm install --ignore-scripts
+          npm test
+          python3 test/validate-manifest.py
+      - name: Deploy development
+        if: inputs.environment != 'production'
+        run: forge deploy --non-interactive
+      - name: Upgrade development install on kuilxhaia
+        if: inputs.environment != 'production'
+        run: forge install --upgrade --site kuilxhaia.atlassian.net --product jira --environment development --non-interactive
+      - name: Deploy production
+        if: inputs.environment != 'development'
+        run: forge deploy --environment production --non-interactive
